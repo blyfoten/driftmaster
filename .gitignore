@@ -1,5 +1,5 @@
-# Rust target build directory
-/target/
+# Rust target build directory (workspace root and any crate that gets built alone)
+target/
 **/*.rs.bk
 *.pdb
 

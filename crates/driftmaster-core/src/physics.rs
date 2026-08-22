@@ -1,4 +1,6 @@
-use bevy::prelude::*;
+use glam::{Quat, Vec3};
+
+use crate::math::Transform;
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
@@ -154,13 +156,13 @@ impl SurfaceType {
         })[self.index()]
     }
 
-    /// Primary visual color for rendering the road segment.
-    #[allow(dead_code)]
-    pub fn color(&self) -> Color {
+    /// Primary sRGB colour for rendering the road segment. Returned as plain
+    /// components so the core stays free of any renderer's colour type.
+    pub fn color(&self) -> [f32; 3] {
         match self {
-            SurfaceType::Asphalt => Color::srgb(0.16, 0.16, 0.18),
-            SurfaceType::Gravel => Color::srgb(0.50, 0.38, 0.24),
-            SurfaceType::SnowIce => Color::srgb(0.85, 0.92, 0.98),
+            SurfaceType::Asphalt => [0.16, 0.16, 0.18],
+            SurfaceType::Gravel => [0.50, 0.38, 0.24],
+            SurfaceType::SnowIce => [0.85, 0.92, 0.98],
         }
     }
 
@@ -172,15 +174,6 @@ impl SurfaceType {
             SurfaceType::SnowIce => "Snow / Ice (Low Grip)",
         }
     }
-}
-
-/// Identifies a track segment for spatial queries and friction calculation.
-#[derive(Component, Debug, Clone)]
-#[allow(dead_code)]
-pub struct TrackSegment {
-    pub surface: SurfaceType,
-    pub min_z: f32,
-    pub max_z: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +370,7 @@ impl Powertrain {
 // Vehicle
 // ---------------------------------------------------------------------------
 
-#[derive(Component, Debug)]
+#[derive(Debug)]
 pub struct Vehicle {
     pub mass: f32,
     /// Principal moments of inertia: (pitch about X, yaw about Y, roll about Z).
@@ -496,7 +489,7 @@ impl Vehicle {
 }
 
 /// 6-DOF Virtual IMU sensor mounted at the vehicle's Center of Gravity (CG).
-#[derive(Resource, Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ImuSensorData {
     /// Specific force vector in body frame (m/s^2): Ax (Lateral), Ay (Vertical), Az (Longitudinal)
     pub accel_body: Vec3,
@@ -526,19 +519,6 @@ pub struct ImuSensorData {
     pub brake: f32,
     pub handbrake: bool,
     pub steering_deg: f32,
-}
-
-/// Active camera mode (Wide-angle hood/bumper vs Chase camera).
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CameraMode {
-    #[default]
-    HoodWideAngle,
-    ChaseOrbit,
-}
-
-#[derive(Component)]
-pub struct VisualWheel {
-    pub wheel_index: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -945,101 +925,6 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         let ground = track.height(0.0, -90.0);
         *transform = Transform::from_xyz(0.0, ground + 0.55, -90.0);
         car.reset();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bevy systems
-// ---------------------------------------------------------------------------
-
-pub fn vehicle_physics_system(
-    time: Res<Time>,
-    track: Res<Track>,
-    mut car_query: Query<(&mut Transform, &mut Vehicle)>,
-) {
-    let frame_dt = time.delta_seconds();
-    if frame_dt <= 0.0 {
-        return;
-    }
-
-    for (mut transform, mut car) in car_query.iter_mut() {
-        car.accumulator = (car.accumulator + frame_dt).min(PHYSICS_DT * MAX_SUBSTEPS as f32);
-        while car.accumulator >= PHYSICS_DT {
-            car.accumulator -= PHYSICS_DT;
-            step(&mut car, &mut transform, &track, PHYSICS_DT);
-        }
-    }
-}
-
-/// Drives the visual wheel meshes from the solver state.
-pub fn wheel_visual_system(
-    car_query: Query<&Vehicle>,
-    mut wheel_query: Query<(&VisualWheel, &mut Transform), Without<Vehicle>>,
-) {
-    let Ok(car) = car_query.get_single() else {
-        return;
-    };
-
-    // Cylinder base axis is Y; rotate 90 deg about Z so the axle lies along X.
-    let base_orient = Quat::from_rotation_z(PI * 0.5);
-    for (vis_wheel, mut w_transform) in wheel_query.iter_mut() {
-        let wheel = &car.wheels[vis_wheel.wheel_index];
-        w_transform.translation = Vec3::new(
-            wheel.local_mount.x,
-            wheel.local_mount.y - (wheel.rest_length - wheel.compression),
-            wheel.local_mount.z,
-        );
-        w_transform.rotation = Quat::from_rotation_y(wheel.steer)
-            * Quat::from_rotation_x(wheel.angular_rotation)
-            * base_orient;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 6-DOF IMU Sensor System (Center of Gravity Body Frame)
-// ---------------------------------------------------------------------------
-
-pub fn imu_sensor_system(
-    car_query: Query<(&Transform, &Vehicle)>,
-    track: Res<Track>,
-    mut sensor_data: ResMut<ImuSensorData>,
-) {
-    for (transform, car) in car_query.iter() {
-        let inv_rot = transform.rotation.inverse();
-
-        // Specific force = a - g, taken straight from the solver's force sum so
-        // the trace is clean instead of being differentiated from velocity.
-        let specific_force_world = car.linear_accel - Vec3::new(0.0, -GRAVITY, 0.0);
-
-        sensor_data.accel_body = inv_rot * specific_force_world;
-        sensor_data.gyro_body = inv_rot * car.angular_velocity;
-        sensor_data.speed_kmh = car.velocity.length() * 3.6;
-        sensor_data.lateral_g = sensor_data.accel_body.x / GRAVITY;
-        sensor_data.longitudinal_g = sensor_data.accel_body.z / GRAVITY;
-
-        sensor_data.current_surface =
-            track.surface(transform.translation.x, transform.translation.z);
-
-        for i in 0..4 {
-            sensor_data.suspension_compression[i] = car.wheels[i].compression;
-            sensor_data.wheel_load[i] = car.wheels[i].load;
-            sensor_data.slip_angle_deg[i] = car.wheels[i].slip_angle.to_degrees();
-            sensor_data.slip_ratio[i] = car.wheels[i].slip_ratio;
-        }
-
-        let body_vel = inv_rot * car.velocity;
-        sensor_data.body_slip_deg = if body_vel.length() > 0.5 {
-            (-body_vel.x).atan2(body_vel.z).to_degrees()
-        } else {
-            0.0
-        };
-
-        sensor_data.engine_rpm = car.powertrain.rpm;
-        sensor_data.gear = car.powertrain.gear_label();
-        sensor_data.throttle = car.throttle;
-        sensor_data.brake = car.brake;
-        sensor_data.handbrake = car.handbrake;
-        sensor_data.steering_deg = car.steering_angle.to_degrees();
     }
 }
 

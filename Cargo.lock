@@ -1602,6 +1602,14 @@ name = "driftmaster"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "driftmaster-core",
+]
+
+[[package]]
+name = "driftmaster-core"
+version = "0.1.0"
+dependencies = [
+ "glam",
 ]
 
 [[package]]

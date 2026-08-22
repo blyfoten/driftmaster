@@ -1,3 +1,6 @@
+[workspace]
+members = ["crates/driftmaster-core"]
+
 [package]
 name = "driftmaster"
 version = "0.1.0"
@@ -7,6 +10,7 @@ description = "3D 4WD Rallycross Simulation with Raycast Suspension, Friction Ci
 
 [dependencies]
 bevy = { version = "0.14", default-features = true }
+driftmaster-core = { path = "crates/driftmaster-core" }
 
 [profile.dev]
 opt-level = 1

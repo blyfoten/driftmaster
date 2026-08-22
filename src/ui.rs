@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use crate::physics::{CameraMode, ImuSensorData};
+use crate::sim::{CameraMode, Telemetry};
 
 #[derive(Component)]
 pub struct TelemetryText;
@@ -48,7 +48,7 @@ pub fn setup_ui(mut commands: Commands) {
 }
 
 pub fn update_ui_system(
-    imu: Res<ImuSensorData>,
+    imu: Res<Telemetry>,
     cam_mode: Res<CameraMode>,
     mut query: Query<&mut Text, With<TelemetryText>>,
 ) {

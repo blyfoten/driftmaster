@@ -19,7 +19,9 @@
 //!   directly produces slow showboating. Drifting emerges here wherever
 //!   drifting is the fast way round.
 
-use bevy::prelude::*;
+use glam::{Quat, Vec2, Vec3};
+
+use crate::math::Transform;
 
 use crate::physics::{self, apply_steer_input, SurfaceType, Vehicle, GRAVITY, PHYSICS_DT};
 use crate::track::{Track, TrackPoint};

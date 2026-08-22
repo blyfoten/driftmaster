@@ -1,17 +1,18 @@
-/// Headless training environment. The game binary does not drive it yet - it
-/// exists for the RL work - so the module carries an allow until that lands.
-#[allow(dead_code)]
-mod baseline;
-#[allow(dead_code)]
-mod env;
-mod physics;
-mod track;
+mod render;
+mod sim;
 mod ui;
 
 use bevy::prelude::*;
 use bevy::render::camera::PerspectiveProjection;
-use physics::*;
-use track::{setup_track, Track};
+
+use driftmaster_core::physics::{apply_steer_input, Vehicle};
+use driftmaster_core::track::Track;
+
+use render::setup_track;
+use sim::{
+    imu_sensor_system, vehicle_physics_system, wheel_visual_system, Car, CameraMode, Circuit,
+    Telemetry, VisualWheel,
+};
 use ui::{setup_ui, update_ui_system};
 
 #[derive(Component)]
@@ -32,8 +33,8 @@ fn main() {
         }))
         // The circuit is a plain resource, built before any system runs. Swapping
         // in a generated layout is now a one-line change here.
-        .insert_resource(Track::default())
-        .init_resource::<ImuSensorData>()
+        .insert_resource(Circuit(Track::default()))
+        .init_resource::<Telemetry>()
         .init_resource::<CameraMode>()
         .add_systems(Startup, (setup_track, setup_vehicle, setup_ui))
         .add_systems(
@@ -59,7 +60,7 @@ fn setup_vehicle(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    track: Res<Track>,
+    track: Res<Circuit>,
 ) {
     // Rally Chassis (Body)
     let chassis_mesh = meshes.add(Cuboid::new(1.9, 0.55, 4.2));
@@ -107,7 +108,7 @@ fn setup_vehicle(
                 transform: Transform::from_translation(start_pos),
                 ..default()
             },
-            vehicle,
+            Car(vehicle),
         ))
         .with_children(|parent| {
             // Cabin
@@ -182,9 +183,9 @@ fn setup_vehicle(
 
 fn vehicle_input_system(
     keyboard: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Vehicle)>,
+    mut query: Query<(&mut Transform, &mut Car)>,
     mut cam_mode: ResMut<CameraMode>,
-    track: Res<Track>,
+    track: Res<Circuit>,
     time: Res<Time>,
 ) {
     let dt = time.delta_seconds();
@@ -238,7 +239,7 @@ fn vehicle_input_system(
 fn camera_switch_and_follow_system(
     cam_mode: Res<CameraMode>,
     time: Res<Time>,
-    car_query: Query<&Transform, (With<Vehicle>, Without<FollowCamera>, Without<HoodCamera>)>,
+    car_query: Query<&Transform, (With<Car>, Without<FollowCamera>, Without<HoodCamera>)>,
     mut hood_cam_query: Query<&mut Camera, (With<HoodCamera>, Without<FollowCamera>)>,
     mut follow_cam_query: Query<(&mut Camera, &mut Transform), (With<FollowCamera>, Without<HoodCamera>)>,
 ) {

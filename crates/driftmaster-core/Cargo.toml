@@ -1,0 +1,15 @@
+[package]
+name = "driftmaster-core"
+version = "0.1.0"
+edition = "2021"
+description = "Engine-free vehicle dynamics, circuit geometry and headless training environment for DriftMaster"
+
+[dependencies]
+# Pinned to the version Bevy 0.14 re-exports as bevy::math, so Vec3/Quat are
+# literally the same types on both sides of the crate boundary and no
+# conversion is needed for the maths.
+glam = "0.27"
+
+[dev-dependencies]
+
+[lints.rust]

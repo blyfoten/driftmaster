@@ -13,7 +13,7 @@
 //! and drives inside it, so it understeers wide on snow and never touches the
 //! handbrake. That gap is exactly the part worth learning.
 
-use bevy::prelude::*;
+use crate::math::Transform;
 
 use crate::env::Action;
 use crate::physics::{max_steer_angle, Vehicle, GRAVITY};
