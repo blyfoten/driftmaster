@@ -696,6 +696,14 @@ pub const STEER_RATE: f32 = 2.6;
 /// a slide feel natural on a keyboard.
 pub const STEER_RETURN_RATE: f32 = 4.5;
 
+/// Road-wheel angle available at a given speed (rad).
+///
+/// Full lock while manoeuvring, wound back as speed builds. A controller that
+/// wants a specific road-wheel angle needs this to turn it into rack input.
+pub fn max_steer_angle(speed_mps: f32) -> f32 {
+    MAX_STEER_LOCK / (1.0 + (speed_mps / 26.0).powf(1.5))
+}
+
 /// Drives the steering rack from a normalised input in `[-1, 1]`, positive left.
 ///
 /// Speed-sensitive lock (full lock while manoeuvring, wound back to a realistic
@@ -704,8 +712,7 @@ pub const STEER_RETURN_RATE: f32 = 4.5;
 /// inhabits exactly the vehicle a human does instead of writing the road-wheel
 /// angle directly and getting dynamics no driver could produce.
 pub fn apply_steer_input(car: &mut Vehicle, input: f32, dt: f32) {
-    let speed_mps = car.velocity.length();
-    let max_steer = MAX_STEER_LOCK / (1.0 + (speed_mps / 26.0).powf(1.5));
+    let max_steer = max_steer_angle(car.velocity.length());
 
     let target = input.clamp(-1.0, 1.0) * max_steer;
     let returning =

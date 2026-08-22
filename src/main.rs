@@ -1,6 +1,8 @@
 /// Headless training environment. The game binary does not drive it yet - it
 /// exists for the RL work - so the module carries an allow until that lands.
 #[allow(dead_code)]
+mod baseline;
+#[allow(dead_code)]
 mod env;
 mod physics;
 mod track;
