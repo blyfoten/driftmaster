@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy::render::render_asset::RenderAssetUsages;
+use std::sync::OnceLock;
 use crate::physics::{SurfaceType, TrackSegment};
 
 // ---------------------------------------------------------------------------
@@ -87,87 +88,190 @@ pub fn get_base_terrain(x: f32, z: f32) -> f32 {
     ((x * f1).sin() * (z * f1).cos() * 1.5) - 0.8
 }
 
-/// Queries continuous 3D elevation matching the rendered road surface perfectly across full width.
-pub fn get_track_height(x: f32, z: f32) -> f32 {
-    let nodes = generate_track_spline();
-    let num_nodes = nodes.len();
+// ---------------------------------------------------------------------------
+// Cached spatial index over the centreline
+//
+// The physics solver samples the terrain several times per wheel per sub-step,
+// so the elevation query has to be cheap. The spline is built once and bucketed
+// into a uniform grid; a query only tests the handful of segments that could
+// possibly be the nearest one.
+// ---------------------------------------------------------------------------
+
+/// Grid cell size (m).
+const CELL: f32 = 12.0;
+/// Beyond this distance from the centreline the query falls back to background
+/// terrain anyway, so segments further away than this never need considering.
+const QUERY_MARGIN: f32 = 22.0;
+/// Width of the cosine blend from road edge into background terrain.
+const SHOULDER: f32 = 8.0;
+
+struct TrackIndex {
+    nodes: Vec<TrackNode>,
+    min_x: f32,
+    min_z: f32,
+    nx: usize,
+    nz: usize,
+    buckets: Vec<Vec<u32>>,
+}
+
+impl TrackIndex {
+    fn bucket(&self, x: f32, z: f32) -> Option<&[u32]> {
+        let cx = ((x - self.min_x) / CELL).floor();
+        let cz = ((z - self.min_z) / CELL).floor();
+        if cx < 0.0 || cz < 0.0 {
+            return None;
+        }
+        let (cx, cz) = (cx as usize, cz as usize);
+        if cx >= self.nx || cz >= self.nz {
+            return None;
+        }
+        Some(&self.buckets[cz * self.nx + cx])
+    }
+}
+
+fn track_index() -> &'static TrackIndex {
+    static INDEX: OnceLock<TrackIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let nodes = generate_track_spline();
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+        for n in &nodes {
+            min_x = min_x.min(n.pos.x);
+            max_x = max_x.max(n.pos.x);
+            min_z = min_z.min(n.pos.z);
+            max_z = max_z.max(n.pos.z);
+        }
+        let pad = QUERY_MARGIN + CELL;
+        min_x -= pad;
+        min_z -= pad;
+        max_x += pad;
+        max_z += pad;
+
+        let nx = (((max_x - min_x) / CELL).ceil() as usize).max(1);
+        let nz = (((max_z - min_z) / CELL).ceil() as usize).max(1);
+        let mut buckets = vec![Vec::<u32>::new(); nx * nz];
+
+        let count = nodes.len();
+        for i in 0..count {
+            let a = nodes[i].pos;
+            let b = nodes[(i + 1) % count].pos;
+            let lo_x = a.x.min(b.x) - QUERY_MARGIN;
+            let hi_x = a.x.max(b.x) + QUERY_MARGIN;
+            let lo_z = a.z.min(b.z) - QUERY_MARGIN;
+            let hi_z = a.z.max(b.z) + QUERY_MARGIN;
+
+            let cx0 = (((lo_x - min_x) / CELL).floor().max(0.0) as usize).min(nx - 1);
+            let cx1 = (((hi_x - min_x) / CELL).floor().max(0.0) as usize).min(nx - 1);
+            let cz0 = (((lo_z - min_z) / CELL).floor().max(0.0) as usize).min(nz - 1);
+            let cz1 = (((hi_z - min_z) / CELL).floor().max(0.0) as usize).min(nz - 1);
+
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    buckets[cz * nx + cx].push(i as u32);
+                }
+            }
+        }
+
+        TrackIndex { nodes, min_x, min_z, nx, nz, buckets }
+    })
+}
+
+/// Combined elevation + surface lookup. Both used to walk the whole spline
+/// independently; doing it once halves the work in the physics hot path.
+pub fn query_track(x: f32, z: f32) -> (f32, SurfaceType) {
+    let index = track_index();
+    let count = index.nodes.len();
+
     let mut min_dist_sq = f32::MAX;
-    let mut best_y = 0.0;
-    let mut track_w = 18.0;
+    let mut best_y = 0.0_f32;
+    let mut track_w = 18.0_f32;
+    let mut surface = SurfaceType::Asphalt;
 
-    for i in 0..num_nodes {
-        let a = &nodes[i];
-        let b = &nodes[(i + 1) % num_nodes];
-        let vx = b.pos.x - a.pos.x;
-        let vz = b.pos.z - a.pos.z;
-        let len_sq = vx * vx + vz * vz;
-        if len_sq < 1e-6 {
-            continue;
+    if let Some(bucket) = index.bucket(x, z) {
+        for &seg in bucket {
+            let a = &index.nodes[seg as usize];
+            let b = &index.nodes[(seg as usize + 1) % count];
+            let vx = b.pos.x - a.pos.x;
+            let vz = b.pos.z - a.pos.z;
+            let len_sq = vx * vx + vz * vz;
+            if len_sq < 1e-6 {
+                continue;
+            }
+
+            // Project (x, z) onto continuous line segment A-B
+            let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
+            let proj_x = a.pos.x + vx * t;
+            let proj_z = a.pos.z + vz * t;
+            let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
+
+            if dist_sq < min_dist_sq {
+                min_dist_sq = dist_sq;
+                best_y = a.pos.y + (b.pos.y - a.pos.y) * t;
+                track_w = a.width + (b.width - a.width) * t;
+                surface = if t < 0.5 { a.surface } else { b.surface };
+            }
         }
+    }
 
-        // Project (x, z) onto continuous line segment A-B
-        let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
-        let proj_x = a.pos.x + vx * t;
-        let proj_z = a.pos.z + vz * t;
-        let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
-
-        if dist_sq < min_dist_sq {
-            min_dist_sq = dist_sq;
-            best_y = a.pos.y + (b.pos.y - a.pos.y) * t;
-            track_w = a.width + (b.width - a.width) * t;
-        }
+    if min_dist_sq == f32::MAX {
+        // Nothing within the margin - pure background terrain.
+        return (get_base_terrain(x, z), SurfaceType::Gravel);
     }
 
     let dist = min_dist_sq.sqrt();
     let half_w = track_w * 0.5;
-    let shoulder = 8.0;
 
-    if dist <= half_w {
+    let height = if dist <= half_w {
         // Exact road surface elevation across full road width
         best_y
-    } else if dist <= half_w + shoulder {
+    } else if dist <= half_w + SHOULDER {
         // Smooth continuous cosine blend into terrain
-        let factor = (dist - half_w) / shoulder;
+        let factor = (dist - half_w) / SHOULDER;
         let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
         let t_y = get_base_terrain(x, z);
         best_y * (1.0 - blend) + t_y * blend
     } else {
         get_base_terrain(x, z)
-    }
+    };
+
+    let surface = if dist > 14.0 { SurfaceType::Gravel } else { surface };
+    (height, surface)
+}
+
+/// Queries continuous 3D elevation matching the rendered road surface perfectly across full width.
+pub fn get_track_height(x: f32, z: f32) -> f32 {
+    query_track(x, z).0
 }
 
 /// Identifies the road surface at any given (x, z) coordinate.
 pub fn get_surface_at(x: f32, z: f32) -> SurfaceType {
-    let nodes = generate_track_spline();
-    let num_nodes = nodes.len();
-    let mut min_dist_sq = f32::MAX;
-    let mut surface = SurfaceType::Asphalt;
+    query_track(x, z).1
+}
 
-    for i in 0..num_nodes {
-        let a = &nodes[i];
-        let b = &nodes[(i + 1) % num_nodes];
-        let vx = b.pos.x - a.pos.x;
-        let vz = b.pos.z - a.pos.z;
-        let len_sq = vx * vx + vz * vz;
-        if len_sq < 1e-6 {
-            continue;
-        }
+/// Everything the tyre model needs about the ground under one contact patch.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundSample {
+    pub height: f32,
+    /// Unit surface normal.
+    pub normal: Vec3,
+    /// Height gradient as (dh/dx, dh/dz).
+    pub slope: Vec2,
+    pub surface: SurfaceType,
+}
 
-        let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
-        let proj_x = a.pos.x + vx * t;
-        let proj_z = a.pos.z + vz * t;
-        let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
-
-        if dist_sq < min_dist_sq {
-            min_dist_sq = dist_sq;
-            surface = if t < 0.5 { a.surface } else { b.surface };
-        }
-    }
-
-    if min_dist_sq.sqrt() > 14.0 {
-        SurfaceType::Gravel
-    } else {
-        surface
+/// Samples elevation, slope and surface at a point. The normal comes from
+/// central differences, which is what lets the car lean into banking, lose
+/// grip over a crest and settle correctly on a slope.
+pub fn sample_ground(x: f32, z: f32) -> GroundSample {
+    const D: f32 = 0.6;
+    let (height, surface) = query_track(x, z);
+    let dhdx = (query_track(x + D, z).0 - query_track(x - D, z).0) / (2.0 * D);
+    let dhdz = (query_track(x, z + D).0 - query_track(x, z - D).0) / (2.0 * D);
+    GroundSample {
+        height,
+        normal: Vec3::new(-dhdx, 1.0, -dhdz).normalize(),
+        slope: Vec2::new(dhdx, dhdz),
+        surface,
     }
 }
 

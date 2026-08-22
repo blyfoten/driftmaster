@@ -23,18 +23,23 @@ driftmaster/
 
 ### Module Responsibilities
 - **[src/physics.rs](file:///c:/git/driftmaster/src/physics.rs)**:
-  - **Sub-Stepping**: Solves physics with 4 sub-steps per frame ($\Delta t_{\text{sub}} = \Delta t / 4$) for rock-solid numerical stability and zero spring jitter.
-  - **Suspension Tuning**: Critically damped spring-damper system ($k = 24,000\,\text{N/m}$, $c = 4,500\,\text{N}\cdot\text{s/m}$, rest length $0.62\,\text{m}$, wheel radius $0.35\,\text{m}$).
-  - **Anti-Roll Bars (ARB)**: Equal-and-opposite roll stabilizer torque across front ($6,000\,\text{N}\cdot\text{m/m}$) and rear ($5,000\,\text{N}\cdot\text{m/m}$) axles to prevent two-wheel tip-overs.
-  - **Traction & Friction Circle**: Pythagorean friction budget reallocation ($F_{\text{lat}} = \sqrt{F_{\text{max}}^2 - F_{\text{lon}}^2} \cdot \tanh(12.0 \cdot \alpha)$) delivering dynamic lift-off steering grip restoration.
-  - **6-DOF IMU Telemetry**: Specific body-frame acceleration $[A_x, A_y, A_z]$ (accelerometer) and body angular rates $[G_x, G_y, G_z]$ (gyroscope) queried directly from vehicle CG.
+  - **Fixed-Step Solver**: `step()` is a pure `(&mut Vehicle, &mut Transform, dt)` function run from an accumulator at a fixed $\Delta t = 1/300\,\text{s}$ (max `MAX_SUBSTEPS = 20` per frame). Being Bevy-free it is exercised directly by the unit tests at the bottom of the file.
+  - **Powertrain**: Torque-curve engine (340 N·m @ 4,600 rpm, 7,200 rpm limiter) → auto clutch → 6-speed automatic + reverse (final drive 5.2) → 40/60 centre split with viscous LSDs on both axles and across the centre diff. Each wheel carries a real angular velocity state, so wheelspin, lockup and engine braking emerge rather than being scripted.
+  - **Tyre Model**: Transient brush/relaxation carcass ($\sigma_x = 0.28\,\text{m}$, $\sigma_y = 0.45\,\text{m}$) feeding a normalised Magic Formula. Slip ratio and $\tan\alpha$ are each divided by their surface-specific peak, combined into one slip vector $s$, and evaluated once: $\vec{F} = \mu(F_z)\,F_z\,f(s)\,\hat{s}$. The friction ellipse is implicit, and the relaxation model stays well behaved down to zero speed (real stiction, no low-speed jitter or creep).
+  - **Load Sensitivity**: $\mu = \mu_0\left(1 - 0.20\left(F_z/F_{z,0} - 1\right)\right)$ — this is what makes lateral load transfer actually cost grip and gives the car its handling balance.
+  - **Suspension**: Raycast strut per corner ($k = 30/33\,\text{kN/m}$ front/rear, asymmetric bump/rebound damping, progressive bump stop, 0.44 m travel, wheel radius 0.33 m). Tyre forces are applied **at the contact patch**, so body roll, dive and squat fall out of the rigid-body solve.
+  - **Anti-Roll Bars (ARB)**: Load transfer proportional to the left/right travel difference, front $12,000$ and rear $15,000\,\text{N/m}$ (rear-biased for a mild rally oversteer balance).
+  - **Aerodynamics**: Drag ($C_dA = 0.90\,\text{m}^2$) and downforce ($C_lA = 0.70\,\text{m}^2$, 42% front) applied at the axle lines, giving a drag-limited top speed and genuine high-speed stability.
+  - **Rigid Body**: Full inertia tensor with the gyroscopic $\vec{\omega} \times I\vec{\omega}$ term solved in the body frame. No blanket angular-velocity decay — rotation is stopped by tyre and aero forces alone.
+  - **6-DOF IMU Telemetry**: Specific body-frame acceleration $[A_x, A_y, A_z]$ (accelerometer) and body angular rates $[G_x, G_y, G_z]$ (gyroscope) taken directly from the solver's force sum at the CG, plus per-corner load, slip angle, slip ratio and gear/rpm.
 - **[src/track.rs](file:///c:/git/driftmaster/src/track.rs)**:
   - **Circuit Waypoints**: 17 Catmull-Rom control nodes interpolated into 272 fine-sampled spline nodes with $C^2$ continuous curvature and smooth tangent alignment at the start grid.
+  - **Cached Spatial Index**: The spline is built once into a `OnceLock` and bucketed into a 12 m uniform grid, so a terrain query tests ~12 segments instead of all 272. `query_track(x, z)` returns elevation and surface together; `sample_ground(x, z)` adds the surface normal and gradient by central differences. The physics hot loop depends on these being cheap.
   - **Continuous Elevation**: `get_track_height(x, z)` uses exact line-segment projection:
     - On-road ($d \le W/2$): returns exact road elevation (zero sag/sinking).
     - Transition ($W/2 < d \le W/2 + 8.0$): smooth cosine blend into background rolling terrain.
   - **Unified Closed Ribbon Meshes**: Continuous closed indexed triangle strips for road, outward curbs, and shoulders with upward counter-clockwise winding `[i0, i2, i1, i1, i2, i3]`.
-  - **Surfaces**: Asphalt ($\mu = 1.05$), Gravel ($\mu = 0.60$), Snow/Ice ($\mu = 0.18$).
+  - **Surfaces**: Asphalt ($\mu = 1.28$), Gravel ($\mu = 0.78$), Snow/Ice ($\mu = 0.34$). Competition-tyre values. Each surface also carries its own peak slip ratio / slip angle and post-peak sliding plateau — see `SurfaceType` in `physics.rs`. To change how grippy the car feels overall, `friction_coefficient()` is the first lever and the sliding plateau in `tire_curve()` is the second.
 - **[src/main.rs](file:///c:/git/driftmaster/src/main.rs)**:
   - Spawn coordinates: $(0.0, 0.65, -90.0)$ on the main straight.
   - Controls & Cameras: <kbd>W</kbd>/<kbd>S</kbd> (Throttle/Brake), <kbd>A</kbd>/<kbd>D</kbd> (Steering), <kbd>Space</kbd> (Handbrake), <kbd>C</kbd> (105° Hood / Chase camera), <kbd>R</kbd> (Reset).
@@ -62,11 +67,18 @@ driftmaster/
    ```powershell
    cargo check
    ```
-2. **Launch Game**:
+2. **Verify Vehicle Dynamics** (head-less, no window required):
+   ```powershell
+   cargo test
+   ```
+   The suite in `src/physics.rs` asserts on behaviour, not implementation: the car settles at rest without creeping, reaches 100 km/h in a plausible time, stops from 25 m/s inside a realistic distance and stays stopped, generates lateral load transfer and body roll, locks the rear axle on the handbrake, keeps peak lateral acceleration inside the friction budget, and stays finite under 30 s of abusive input. **Run it after any physics change.**
+3. **Launch Game**:
    ```powershell
    cargo run
    ```
-3. **Key Guidelines for Future Modifications**:
+4. **Key Guidelines for Future Modifications**:
    - Always keep road meshes as continuous closed ribbons; do not create disconnected sub-quad entities that cause normal seams or shadow acne.
-   - Maintain the 4-step physics sub-stepping in `vehicle_physics_system` to preserve spring-damper numerical stability.
+   - Do not lower `PHYSICS_DT` below ~1/250 s. The wheel-spin/tyre-carcass loop has a natural frequency around 150 rad/s and will go unstable with a coarser step.
+   - Keep tyre forces applied at the contact patch, not the hub. Moving them back to the hub silently removes all body roll, dive and squat.
+   - Resist adding blanket damping (`velocity *= 0.98`) to fix an instability — it flattens the whole model's feel. Find the real cause instead.
    - When modifying `TRACK_WAYPOINTS`, ensure the start straight has at least 3 consecutive collinear points along $X=0$ for tangent alignment.

@@ -14,6 +14,12 @@ pub struct FollowCamera;
 #[derive(Component)]
 pub struct HoodCamera;
 
+/// Maximum road-wheel steer angle at parking speed (~34 deg).
+const MAX_STEER_LOCK: f32 = 0.60;
+/// Steering rack speed, rad/s of road-wheel angle.
+const STEER_RATE: f32 = 2.6;
+const STEER_RETURN_RATE: f32 = 4.5;
+
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -32,10 +38,12 @@ fn main() {
             (
                 vehicle_input_system,
                 vehicle_physics_system,
+                wheel_visual_system,
                 imu_sensor_system,
                 camera_switch_and_follow_system,
                 update_ui_system,
-            ),
+            )
+                .chain(),
         )
         .run();
 }
@@ -68,39 +76,24 @@ fn setup_vehicle(
     });
 
     // Wheel geometry and material
-    let wheel_mesh = meshes.add(Cylinder::new(0.35, 0.28));
+    let vehicle = Vehicle::rally_default();
+    let wheel_radius = vehicle.wheels[0].radius;
+    let wheel_mesh = meshes.add(Cylinder::new(wheel_radius, 0.28));
     let wheel_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.12, 0.12, 0.12),
         perceptual_roughness: 0.9,
         ..default()
     });
 
-    // 4WD critically damped rally suspension configuration
-    let rest_len = 0.62;
-    let stiffness = 24_000.0;
-    let damping = 4_500.0;
-    let radius = 0.35;
-
-    let wheel_configs = [
-        // 0: Front-Left
-        (Vec3::new(-1.02, 0.0, 1.35), true),
-        // 1: Front-Right
-        (Vec3::new(1.02, 0.0, 1.35), true),
-        // 2: Rear-Left
-        (Vec3::new(-1.02, 0.0, -1.35), false),
-        // 3: Rear-Right
-        (Vec3::new(1.02, 0.0, -1.35), false),
+    let wheel_mounts: [Vec3; 4] = [
+        vehicle.wheels[0].local_mount,
+        vehicle.wheels[1].local_mount,
+        vehicle.wheels[2].local_mount,
+        vehicle.wheels[3].local_mount,
     ];
 
-    let wheels = [
-        Wheel { local_mount: wheel_configs[0].0, rest_length: rest_len, spring_stiffness: stiffness, damping, radius, is_front: wheel_configs[0].1, compression: 0.0, angular_rotation: 0.0 },
-        Wheel { local_mount: wheel_configs[1].0, rest_length: rest_len, spring_stiffness: stiffness, damping, radius, is_front: wheel_configs[1].1, compression: 0.0, angular_rotation: 0.0 },
-        Wheel { local_mount: wheel_configs[2].0, rest_length: rest_len, spring_stiffness: stiffness, damping, radius, is_front: wheel_configs[2].1, compression: 0.0, angular_rotation: 0.0 },
-        Wheel { local_mount: wheel_configs[3].0, rest_length: rest_len, spring_stiffness: stiffness, damping, radius, is_front: wheel_configs[3].1, compression: 0.0, angular_rotation: 0.0 },
-    ];
-
-    // Spawn Vehicle Root on Start Grid
-    let start_pos = Vec3::new(0.0, 0.65, -90.0);
+    // Spawn Vehicle Root on Start Grid, just clear of the settled ride height
+    let start_pos = Vec3::new(0.0, track::get_track_height(0.0, -90.0) + 0.55, -90.0);
 
     commands
         .spawn((
@@ -110,19 +103,7 @@ fn setup_vehicle(
                 transform: Transform::from_translation(start_pos),
                 ..default()
             },
-            Vehicle {
-                mass: 1250.0,
-                velocity: Vec3::ZERO,
-                prev_velocity: Vec3::ZERO,
-                angular_velocity: Vec3::ZERO,
-                steering_angle: 0.0,
-                throttle: 0.0,
-                brake: 0.0,
-                handbrake: false,
-                wheels,
-                drive_torque: 8500.0, // Balanced, controllable rally power
-                brake_torque: 14000.0,
-            },
+            vehicle,
         ))
         .with_children(|parent| {
             // Cabin
@@ -135,7 +116,7 @@ fn setup_vehicle(
 
             // 4 Visible Wheels (oriented with axle along X axis)
             let base_orient = Quat::from_rotation_z(1.5707963_f32);
-            for (i, &(mount, _)) in wheel_configs.iter().enumerate() {
+            for (i, &mount) in wheel_mounts.iter().enumerate() {
                 parent.spawn((
                     PbrBundle {
                         mesh: wheel_mesh.clone(),
@@ -214,43 +195,46 @@ fn vehicle_input_system(
     for (mut transform, mut car) in query.iter_mut() {
         // Reset Car
         if keyboard.just_pressed(KeyCode::KeyR) {
-            transform.translation = Vec3::new(0.0, 0.65, -90.0);
+            transform.translation =
+                Vec3::new(0.0, track::get_track_height(0.0, -90.0) + 0.55, -90.0);
             transform.rotation = Quat::IDENTITY;
-            car.velocity = Vec3::ZERO;
-            car.prev_velocity = Vec3::ZERO;
-            car.angular_velocity = Vec3::ZERO;
-            car.steering_angle = 0.0;
-            car.throttle = 0.0;
-            car.brake = 0.0;
-            car.handbrake = false;
+            car.reset();
             continue;
         }
 
-        // Speed-sensitive steering: agile at low speeds, stable at high speeds
+        // Speed-sensitive steering lock: full lock while manoeuvring, wound back
+        // to a realistic road-wheel angle as speed builds.
         let speed_mps = car.velocity.length();
-        let speed_factor = (1.0 - (speed_mps / 50.0)).clamp(0.42, 1.0);
-        let max_steer = 0.52 * speed_factor; // ~30 deg at low speed, ~13 deg at 100+ km/h
+        let max_steer = MAX_STEER_LOCK / (1.0 + (speed_mps / 26.0).powf(1.5));
 
-        let mut target_steer = 0.0;
+        let mut input = 0.0_f32;
         if keyboard.pressed(KeyCode::KeyA) || keyboard.pressed(KeyCode::ArrowLeft) {
-            target_steer += max_steer;
+            input += 1.0;
         }
         if keyboard.pressed(KeyCode::KeyD) || keyboard.pressed(KeyCode::ArrowRight) {
-            target_steer -= max_steer;
+            input -= 1.0;
         }
-        car.steering_angle += (target_steer - car.steering_angle) * (14.0 * dt).min(1.0);
+
+        // Rate-limited steering, with a faster return to centre than turn-in -
+        // that asymmetry is what makes catching a slide feel natural on a keyboard.
+        let target = input * max_steer;
+        let returning = target.abs() < car.steering_angle.abs()
+            || target * car.steering_angle < 0.0;
+        let rate = if returning { STEER_RETURN_RATE } else { STEER_RATE };
+        let delta = (target - car.steering_angle).clamp(-rate * dt, rate * dt);
+        car.steering_angle = (car.steering_angle + delta).clamp(-max_steer, max_steer);
 
         // Throttle & Brake
-        let mut target_throttle = 0.0;
-        let mut target_brake = 0.0;
-        if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
-            target_throttle = 1.0;
-        }
-        if keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown) {
-            target_brake = 1.0;
-        }
-        car.throttle = target_throttle;
-        car.brake = target_brake;
+        car.throttle = if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
+            1.0
+        } else {
+            0.0
+        };
+        car.brake = if keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown) {
+            1.0
+        } else {
+            0.0
+        };
         car.handbrake = keyboard.pressed(KeyCode::Space);
     }
 }

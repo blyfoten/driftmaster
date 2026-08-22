@@ -8,23 +8,29 @@ Featuring 4WD powertrain, 4-corner raycast suspension with spring-damper physics
 
 ## 🌟 Key Features
 
-### 1. 4WD Powertrain & Raycast Suspension
-- **Independent 4-Wheel Suspension**: Each corner calculates raycast ground penetration, spring displacement force ($F_{\text{spring}} = k \cdot x$), and viscous damping ($F_{\text{damper}} = -c \cdot v_{\text{susp}}$) with $k = 32,000\,\text{N/m}$ and $c = 2,800\,\text{N}\cdot\text{s/m}$.
-- **4WD Torque Distribution**: Drive torque (9,200–9,500 N) distributed equally across all 4 wheels, with engine braking drag and rear handbrake lockup.
-- **Rigid-Body Inertia Tensor**: 3-axis moment of inertia box approximation for realistic pitch, roll, and yaw dynamics during high-speed weight transfers and Scandinavian flicks.
+### 1. Full Powertrain & Raycast Suspension
+- **Engine → Gearbox → Differentials**: A torque-curve engine (340 N·m @ 4,600 rpm, 7,200 rpm limiter) drives an auto clutch, a 6-speed automatic gearbox plus reverse, and a 40/60 centre differential with viscous limited-slip on both axles. **Every wheel carries its own angular velocity**, so wheelspin, brake lockup, engine braking and diff behaviour emerge from the solve instead of being scripted.
+- **Independent 4-Wheel Suspension**: Raycast strut per corner with spring force ($F = k \cdot x$), asymmetric bump/rebound damping and a progressive bump stop ($k = 30$/$33\,\text{kN/m}$ front/rear, 0.44 m travel). Tyre forces act **at the contact patch**, so body roll, dive and squat come out of the rigid-body solve rather than being faked.
+- **Rigid-Body Inertia Tensor**: Full inertia tensor including the gyroscopic $\vec{\omega} \times I\vec{\omega}$ term, solved in the body frame — no blanket angular damping propping the car up.
+- **Aerodynamics**: Drag ($C_dA = 0.90\,\text{m}^2$) plus downforce ($C_lA = 0.70\,\text{m}^2$, 42% front) applied at the axle lines.
 
-### 2. Realistic Friction Circle Tire Grip
-- **Vector-Summed Tire Force**: Longitudinal force ($F_{\text{lon}}$) and lateral cornering force ($F_{\text{lat}} = -C_{\alpha} \cdot v_{\text{slip},\text{lat}}$) are vectorially clamped to the peak friction circle:
-  $$\sqrt{F_{\text{lon}}^2 + F_{\text{lat}}^2} \le \mu \cdot F_N$$
-- As throttle or braking increases, available lateral grip decreases realistically, enabling power slides, drifts, and counter-steering.
+### 2. Transient Magic-Formula Tire Model
+- **Relaxation-Length Carcass**: Slip builds over rolled distance ($\sigma_x = 0.22\,\text{m}$, $\sigma_y = 0.40\,\text{m}$) rather than instantaneously, giving the tyre a natural lag — and real stiction at a standstill, with no low-speed jitter or creep.
+- **Combined Slip in One Curve**: Slip ratio $\kappa$ and $\tan\alpha$ are each normalised by the surface's peak slip, combined into a single slip vector $\vec{s}$, and evaluated once:
+  $$\vec{F} = \mu(F_z)\,F_z\,f(|\vec{s}|)\,\hat{s}, \qquad f(1) = 1$$
+  The friction ellipse is implicit, and $f$ falls away past the peak to a sliding plateau — so the tyre has a real breakaway point and a distinct sliding regime, not just a hard clamp.
+- **Load Sensitivity**: $\mu = \mu_0\left(1 - 0.20\left(F_z/F_{z,0} - 1\right)\right)$, which is what makes weight transfer actually cost grip and gives the car its under/oversteer balance.
+- Measured behaviour: 0–100 km/h in 4.4 s, 201 km/h rev-limited top speed, 100 km/h → rest in 34 m at 1.41 G peak, and steady-state lateral grip of **1.30 G on asphalt, 0.70 G on gravel, 0.31 G on snow** — tracking each surface's $\mu$ almost exactly.
 
 ### 3. Mixed-Surface Rallycross Track
 Traverse continuous track segments with distinct friction coefficients ($\mu$) and visual textures:
 | Surface | Friction ($\mu$) | Characteristics |
 | :--- | :---: | :--- |
-| **Asphalt** | **1.05** | High grip, fast cornering, sharp turn-in, dark tarmac visual |
-| **Gravel** | **0.60** | Moderate grip, loose gravel slides, dust particle plumes, earth tones |
-| **Snow / Ice** | **0.18** | Ultra-low grip, extended braking distances, slippery drift transitions, ice reflections |
+| **Asphalt** | **1.28** | High grip, fast cornering, sharp turn-in, dark tarmac visual |
+| **Gravel** | **0.78** | Moderate grip, loose gravel slides, dust particle plumes, earth tones |
+| **Snow / Ice** | **0.34** | Low grip, extended braking distances, slippery drift transitions, ice reflections |
+
+These are competition-tyre coefficients — a rally car on the right rubber for the surface, not a road car caught out on it. Loose surfaces also reach their peak at a much larger slip angle and keep almost all of their grip once sliding, which is why gravel and snow slide progressively instead of snapping away.
 
 ### 4. 6-DOF Virtual IMU Sensor (Center of Gravity Mount)
 - **Strapdown Accelerometer (Specific Force)**:
@@ -49,7 +55,7 @@ Traverse continuous track segments with distinct friction coefficients ($\mu$) a
 | **Throttle (Accelerate)** | <kbd>W</kbd> / <kbd>▲ Up</kbd> |
 | **Brake / Reverse** | <kbd>S</kbd> / <kbd>▼ Down</kbd> |
 | **Steer Left / Right** | <kbd>A</kbd> <kbd>D</kbd> / <kbd>◄</kbd> <kbd>►</kbd> |
-| **Handbrake** | <kbd>Space</kbd> |
+| **Handbrake** | <kbd>Space</kbd> (locks the rear axle — combined slip does the rest) |
 | **Toggle Camera** | <kbd>C</kbd> (Switch 105° Hood Cam ↔ Chase Cam) |
 | **Reset Vehicle** | <kbd>R</kbd> (Respawn at start line) |
 
@@ -72,6 +78,12 @@ Then navigate to `http://localhost:8080` in your browser.
 Once the Rust toolchain (`cargo`, `rustc`) is installed:
 ```bash
 cargo run --release
+```
+
+Verify the vehicle dynamics head-lessly (no window needed):
+```bash
+cargo test --release                              # behavioural assertions
+cargo test --release -- --ignored --nocapture     # dyno sheet: 0-100, braking, per-surface grip
 ```
 
 ---

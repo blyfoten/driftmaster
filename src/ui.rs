@@ -72,11 +72,20 @@ pub fn update_ui_system(
              |   Gy (Yaw Rate)     : {:+6.2} rad/s                     |\n\
              |   Gz (Roll Rate)    : {:+6.2} rad/s                     |\n\
              +--------------------------------------------------------+\n\
-             | VEHICLE DYNAMICS:                                      |\n\
+             | POWERTRAIN:                                            |\n\
              |   Speed             : {:5.1} km/h                       |\n\
+             |   Gear / Engine     : {:>2}   {:5.0} rpm                  |\n\
+             |   Throttle / Brake  : {:3.0}% / {:3.0}%  {}\n\
+             |   Steering          : {:+5.1} deg                        |\n\
+             +--------------------------------------------------------+\n\
+             | CHASSIS & TYRES:                                       |\n\
              |   Active Surface    : {:<22}             |\n\
              |   Surface Grip (mu) : {:.2}                               |\n\
-             |   Suspension Comp   : FL:{:.2} FR:{:.2} RL:{:.2} RR:{:.2}|\n\
+             |   Body Slip Angle   : {:+5.1} deg                        |\n\
+             |   Susp. Compression : FL:{:.2} FR:{:.2} RL:{:.2} RR:{:.2}|\n\
+             |   Tyre Load (N)     : {:5.0} {:5.0} {:5.0} {:5.0}         |\n\
+             |   Slip Angle (deg)  : {:+5.1} {:+5.1} {:+5.1} {:+5.1}     |\n\
+             |   Slip Ratio        : {:+5.2} {:+5.2} {:+5.2} {:+5.2}     |\n\
              |   Camera Mode       : {:<22}             |\n\
              +--------------------------------------------------------+",
             imu.accel_body.x,
@@ -88,12 +97,31 @@ pub fn update_ui_system(
             imu.gyro_body.y,
             imu.gyro_body.z,
             imu.speed_kmh,
+            imu.gear,
+            imu.engine_rpm,
+            imu.throttle * 100.0,
+            imu.brake * 100.0,
+            if imu.handbrake { "[HANDBRAKE]" } else { "" },
+            imu.steering_deg,
             imu.current_surface.label(),
             mu,
+            imu.body_slip_deg,
             imu.suspension_compression[0],
             imu.suspension_compression[1],
             imu.suspension_compression[2],
             imu.suspension_compression[3],
+            imu.wheel_load[0],
+            imu.wheel_load[1],
+            imu.wheel_load[2],
+            imu.wheel_load[3],
+            imu.slip_angle_deg[0],
+            imu.slip_angle_deg[1],
+            imu.slip_angle_deg[2],
+            imu.slip_angle_deg[3],
+            imu.slip_ratio[0],
+            imu.slip_ratio[1],
+            imu.slip_ratio[2],
+            imu.slip_ratio[3],
             cam_str,
         );
     }

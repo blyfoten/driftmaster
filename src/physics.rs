@@ -1,7 +1,89 @@
 use bevy::prelude::*;
+use std::f32::consts::PI;
+use std::sync::OnceLock;
+
+use crate::track::sample_ground;
+
+// ---------------------------------------------------------------------------
+// Global constants
+// ---------------------------------------------------------------------------
+
+/// Fixed solver step. The tyre/wheel-spin loop is the stiffest part of the model
+/// (natural frequency ~150 rad/s), so it needs a step well below 1/150 s.
+pub const PHYSICS_DT: f32 = 1.0 / 300.0;
+/// Upper bound on solver steps per rendered frame (keeps a stall from spiralling).
+pub const MAX_SUBSTEPS: u32 = 20;
+
+pub const GRAVITY: f32 = 9.81;
+const AIR_DENSITY: f32 = 1.225;
+
+/// Tyre load sensitivity: peak mu falls off as vertical load rises above the
+/// static corner load. This is what makes lateral load transfer actually cost
+/// grip, and is the origin of most steady-state under/oversteer balance.
+const LOAD_SENSITIVITY: f32 = 0.20;
+
+/// Carcass relaxation lengths (m). Forces build up over rolled distance rather
+/// than instantaneously, which gives the tyre a natural lag and - crucially -
+/// makes the model behave correctly all the way down to zero speed.
+const RELAX_LON: f32 = 0.22;
+const RELAX_LAT: f32 = 0.40;
+/// Clamp on the stored carcass deflection, expressed in normalised slip units.
+const DEFL_LIMIT: f32 = 8.0;
+/// Relaxation floor (m/s). Without it the deflection state has no decay path at
+/// zero speed, so a car braked to a standstill winds the carcass up like a
+/// spring and shoves itself backwards when the brakes come off. This is the
+/// standard low-speed extension; at 1.5 m/s it costs a few percent of slip at
+/// walking pace and nothing at all at racing speed.
+const RELAX_FLOOR: f32 = 1.5;
+
+// ---------------------------------------------------------------------------
+// Tyre force curve (normalised Magic Formula)
+// ---------------------------------------------------------------------------
+
+/// Normalised Pacejka-style shape function `f(s)` with `f(0) = 0`, a peak of
+/// exactly `1.0` at `s = 1`, and a sliding plateau of `slide_ratio` as
+/// `s -> inf`. `s` is the combined slip magnitude normalised by the surface's
+/// peak slip, so `mu * Fz * f(s)` is the full force magnitude and the friction
+/// ellipse falls out of the vector construction for free.
+#[derive(Clone, Copy, Debug)]
+pub struct TireCurve {
+    pub b: f32,
+    pub c: f32,
+    pub e: f32,
+}
+
+impl TireCurve {
+    pub fn new(slide_ratio: f32, e: f32) -> Self {
+        let sr = slide_ratio.clamp(0.35, 0.98);
+        // sin(C * pi/2) = slide_ratio, taking the descending branch.
+        let c = 2.0 - (2.0 / PI) * sr.asin();
+        // Place the peak at s = 1: B - E*(B - atan B) = tan(pi / 2C).
+        let target = (PI / (2.0 * c)).tan();
+        let (mut lo, mut hi) = (0.05_f32, 80.0_f32);
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if mid - e * (mid - mid.atan()) < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Self { b: 0.5 * (lo + hi), c, e }
+    }
+
+    #[inline]
+    pub fn eval(&self, s: f32) -> f32 {
+        let bs = self.b * s;
+        (self.c * (bs - self.e * (bs - bs.atan())).atan()).sin()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces
+// ---------------------------------------------------------------------------
 
 /// Road surface types with specific friction coefficients and base colors.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SurfaceType {
     #[default]
     Asphalt,
@@ -10,13 +92,66 @@ pub enum SurfaceType {
 }
 
 impl SurfaceType {
-    /// Peak friction coefficient (mu) for tire-surface interaction.
+    #[inline]
+    fn index(&self) -> usize {
+        match self {
+            SurfaceType::Asphalt => 0,
+            SurfaceType::Gravel => 1,
+            SurfaceType::SnowIce => 2,
+        }
+    }
+
+    /// Peak friction coefficient (mu) for tire-surface interaction. These are
+    /// competition-tyre numbers, not road-car ones: a rally car on its proper
+    /// rubber for the surface, rather than a road tyre caught out on it.
     pub fn friction_coefficient(&self) -> f32 {
         match self {
-            SurfaceType::Asphalt => 1.05,
-            SurfaceType::Gravel => 0.60,
-            SurfaceType::SnowIce => 0.18,
+            SurfaceType::Asphalt => 1.28,
+            SurfaceType::Gravel => 0.78,
+            SurfaceType::SnowIce => 0.34,
         }
+    }
+
+    /// Slip ratio at which the longitudinal force peaks.
+    pub fn peak_slip_ratio(&self) -> f32 {
+        match self {
+            SurfaceType::Asphalt => 0.115,
+            SurfaceType::Gravel => 0.26,
+            SurfaceType::SnowIce => 0.34,
+        }
+    }
+
+    /// tan(slip angle) at which the lateral force peaks. Loose surfaces reach
+    /// their peak much later, which is why gravel and snow slide progressively
+    /// instead of snapping away.
+    pub fn peak_tan_slip_angle(&self) -> f32 {
+        match self {
+            SurfaceType::Asphalt => 0.150,
+            SurfaceType::Gravel => 0.34,
+            SurfaceType::SnowIce => 0.44,
+        }
+    }
+
+    /// Rolling resistance coefficient.
+    pub fn rolling_resistance(&self) -> f32 {
+        match self {
+            SurfaceType::Asphalt => 0.014,
+            SurfaceType::Gravel => 0.045,
+            SurfaceType::SnowIce => 0.030,
+        }
+    }
+
+    /// Force retained deep into the slide, as a fraction of peak. Loose gravel
+    /// bulldozes and keeps almost all of it; tarmac loses about a third.
+    pub fn tire_curve(&self) -> TireCurve {
+        static CURVES: OnceLock<[TireCurve; 3]> = OnceLock::new();
+        CURVES.get_or_init(|| {
+            [
+                TireCurve::new(0.80, 0.40), // asphalt: clear peak, but recoverable past it
+                TireCurve::new(0.94, 0.35), // gravel: broad plateau, easy to hold
+                TireCurve::new(0.90, 0.35), // snow / ice
+            ]
+        })[self.index()]
     }
 
     /// Primary visual color for rendering the road segment.
@@ -48,33 +183,316 @@ pub struct TrackSegment {
     pub max_z: f32,
 }
 
-/// Individual wheel state and suspension parameters.
-#[derive(Debug, Clone)]
+// ---------------------------------------------------------------------------
+// Wheel
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
 pub struct Wheel {
+    // --- fixed setup ---
     pub local_mount: Vec3,
-    pub rest_length: f32,
-    pub spring_stiffness: f32,
-    pub damping: f32,
     pub radius: f32,
+    /// Strut length from the mount to the wheel centre at full droop.
+    pub rest_length: f32,
+    /// Usable suspension travel (equals `rest_length` here).
+    pub travel: f32,
+    pub spring: f32,
+    pub bump_damping: f32,
+    pub rebound_damping: f32,
+    /// Rotational inertia of wheel + brake + hub (kg m^2).
+    pub inertia: f32,
     pub is_front: bool,
+    /// True when the wheel sits on the +X side, which in this coordinate
+    /// system (X = up cross forward) is the left-hand side of the car.
+    pub is_left: bool,
+
+    // --- runtime state ---
     pub compression: f32,
+    /// Real wheel angular velocity (rad/s). Positive = rolling forwards.
+    pub spin: f32,
+    /// Accumulated angle for the visual mesh (rad, wrapped).
     pub angular_rotation: f32,
+    /// Road-wheel steer angle about the chassis up axis (rad).
+    pub steer: f32,
+    pub load: f32,
+    pub grounded: bool,
+    /// Longitudinal / lateral carcass deflection (m).
+    pub defl_lon: f32,
+    pub defl_lat: f32,
+    pub slip_ratio: f32,
+    pub slip_angle: f32,
+    pub force_lon: f32,
+    pub force_lat: f32,
 }
 
-/// Main vehicle physics state (4WD with raycast suspension).
+impl Wheel {
+    pub fn new(local_mount: Vec3, is_front: bool) -> Self {
+        let (spring, bump, rebound) = if is_front {
+            (30_000.0, 3_200.0, 4_600.0)
+        } else {
+            (33_000.0, 3_400.0, 4_900.0)
+        };
+        Self {
+            local_mount,
+            radius: 0.33,
+            rest_length: 0.44,
+            travel: 0.44,
+            spring,
+            bump_damping: bump,
+            rebound_damping: rebound,
+            inertia: 1.4,
+            is_front,
+            is_left: local_mount.x > 0.0,
+            compression: 0.0,
+            spin: 0.0,
+            angular_rotation: 0.0,
+            steer: 0.0,
+            load: 0.0,
+            grounded: false,
+            defl_lon: 0.0,
+            defl_lat: 0.0,
+            slip_ratio: 0.0,
+            slip_angle: 0.0,
+            force_lon: 0.0,
+            force_lat: 0.0,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.compression = 0.0;
+        self.spin = 0.0;
+        self.angular_rotation = 0.0;
+        self.steer = 0.0;
+        self.load = 0.0;
+        self.grounded = false;
+        self.defl_lon = 0.0;
+        self.defl_lat = 0.0;
+        self.slip_ratio = 0.0;
+        self.slip_angle = 0.0;
+        self.force_lon = 0.0;
+        self.force_lat = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Powertrain
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Powertrain {
+    /// -1 = reverse, 0 = neutral, 1..=top = forward.
+    pub gear: i32,
+    pub rpm: f32,
+    pub shift_timer: f32,
+    /// How long the driver has been asking for the opposite direction while
+    /// stationary. Reverse only engages after this passes `REVERSE_DWELL`, so
+    /// braking to a standstill doesn't fire you backwards.
+    pub direction_dwell: f32,
+    pub idle_rpm: f32,
+    pub redline_rpm: f32,
+    pub peak_torque: f32,
+    pub peak_torque_rpm: f32,
+    pub final_drive: f32,
+    /// index 0 = reverse magnitude, 1..=6 = forward gears.
+    pub gear_ratios: [f32; 7],
+    pub efficiency: f32,
+    /// Centre differential torque split to the front axle.
+    pub front_bias: f32,
+    /// Viscous coupling inside each axle (N m per rad/s of wheel speed difference).
+    pub lsd_axle: f32,
+    pub lsd_axle_max: f32,
+    /// Viscous coupling across the centre differential.
+    pub lsd_centre: f32,
+    pub lsd_centre_max: f32,
+}
+
+impl Default for Powertrain {
+    fn default() -> Self {
+        Self {
+            gear: 1,
+            rpm: 950.0,
+            shift_timer: 0.0,
+            direction_dwell: 0.0,
+            idle_rpm: 950.0,
+            redline_rpm: 7200.0,
+            peak_torque: 340.0,
+            peak_torque_rpm: 4600.0,
+            final_drive: 5.2,
+            gear_ratios: [3.40, 3.20, 2.15, 1.62, 1.28, 1.05, 0.85],
+            efficiency: 0.90,
+            front_bias: 0.40,
+            lsd_axle: 45.0,
+            lsd_axle_max: 900.0,
+            lsd_centre: 30.0,
+            lsd_centre_max: 700.0,
+        }
+    }
+}
+
+impl Powertrain {
+    pub fn top_gear(&self) -> i32 {
+        (self.gear_ratios.len() - 1) as i32
+    }
+
+    /// Signed overall ratio from the engine to the wheels.
+    pub fn total_ratio(&self) -> f32 {
+        match self.gear {
+            -1 => -self.gear_ratios[0] * self.final_drive,
+            g if g >= 1 && (g as usize) < self.gear_ratios.len() => {
+                self.gear_ratios[g as usize] * self.final_drive
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Wide-arch torque curve: full-width parabola below the torque peak,
+    /// narrower fall-off above it, hard cut past the limiter.
+    pub fn engine_torque(&self, rpm: f32) -> f32 {
+        let span = if rpm < self.peak_torque_rpm {
+            (self.peak_torque_rpm - self.idle_rpm).max(1.0)
+        } else {
+            (self.redline_rpm - self.peak_torque_rpm).max(1.0)
+        };
+        let x = (rpm - self.peak_torque_rpm) / span;
+        let shape = 1.0 - 0.42 * x * x;
+        let limiter = ((self.redline_rpm + 250.0 - rpm) / 250.0).clamp(0.0, 1.0);
+        (self.peak_torque * shape * limiter).max(0.0)
+    }
+
+    /// Pumping / friction drag of a closed throttle, referred to the crank.
+    fn engine_drag(&self, rpm: f32, throttle: f32) -> f32 {
+        (14.0 + 0.0075 * rpm) * (1.0 - throttle).clamp(0.0, 1.0)
+    }
+
+    pub fn gear_label(&self) -> String {
+        match self.gear {
+            -1 => "R".to_string(),
+            0 => "N".to_string(),
+            g => g.to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle
+// ---------------------------------------------------------------------------
+
 #[derive(Component, Debug)]
 pub struct Vehicle {
     pub mass: f32,
+    /// Principal moments of inertia: (pitch about X, yaw about Y, roll about Z).
+    pub inertia: Vec3,
     pub velocity: Vec3,
-    pub prev_velocity: Vec3,
+    /// World-frame angular velocity (rad/s).
     pub angular_velocity: Vec3,
+    /// World-frame linear acceleration from the last solver step (IMU source).
+    pub linear_accel: Vec3,
+
+    /// Driver-facing reference steer angle. Positive = steering left.
     pub steering_angle: f32,
     pub throttle: f32,
     pub brake: f32,
     pub handbrake: bool,
+
     pub wheels: [Wheel; 4],
-    pub drive_torque: f32,
+    pub powertrain: Powertrain,
+
+    /// Total brake torque at maximum pedal (N m across all four wheels).
     pub brake_torque: f32,
+    pub brake_bias: f32,
+    pub handbrake_torque: f32,
+
+    pub arb_front: f32,
+    pub arb_rear: f32,
+
+    /// Cd * A (m^2).
+    pub drag_area: f32,
+    /// Cl * A (m^2) for downforce.
+    pub lift_area: f32,
+    pub aero_balance: f32,
+
+    pub wheelbase: f32,
+    pub track_width: f32,
+
+    /// Left-over frame time for the fixed-step integrator.
+    pub accumulator: f32,
+}
+
+impl Default for Vehicle {
+    fn default() -> Self {
+        Self::rally_default()
+    }
+}
+
+impl Vehicle {
+    pub fn rally_default() -> Self {
+        // Mount points. +X is the left side (X = up x forward in this frame).
+        let wheels = [
+            Wheel::new(Vec3::new(1.00, 0.18, 1.38), true),   // 0: front-left
+            Wheel::new(Vec3::new(-1.00, 0.18, 1.38), true),  // 1: front-right
+            Wheel::new(Vec3::new(1.00, 0.18, -1.38), false), // 2: rear-left
+            Wheel::new(Vec3::new(-1.00, 0.18, -1.38), false), // 3: rear-right
+        ];
+
+        let mass = 1250.0;
+        // Box approximation, with the yaw term scaled up because a real car
+        // carries a lot of its mass at the ends.
+        let (w, h, l) = (1.85_f32, 1.25_f32, 4.30_f32);
+        let inertia = Vec3::new(
+            (mass / 12.0) * (h * h + l * l),       // pitch (about X)
+            (mass / 12.0) * (w * w + l * l) * 1.27, // yaw   (about Y)
+            (mass / 12.0) * (w * w + h * h),       // roll  (about Z)
+        );
+
+        Self {
+            mass,
+            inertia,
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            linear_accel: Vec3::ZERO,
+            steering_angle: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: false,
+            wheels,
+            powertrain: Powertrain::default(),
+            brake_torque: 7_000.0,
+            brake_bias: 0.62,
+            handbrake_torque: 4_000.0,
+            arb_front: 12_000.0,
+            arb_rear: 15_000.0,
+            drag_area: 0.90,
+            lift_area: 0.70,
+            aero_balance: 0.42,
+            wheelbase: 2.76,
+            track_width: 2.00,
+            accumulator: 0.0,
+        }
+    }
+
+    /// Static vertical load on one corner, used as the tyre load reference.
+    #[inline]
+    pub fn static_corner_load(&self) -> f32 {
+        self.mass * GRAVITY * 0.25
+    }
+
+    pub fn reset(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.angular_velocity = Vec3::ZERO;
+        self.linear_accel = Vec3::ZERO;
+        self.steering_angle = 0.0;
+        self.throttle = 0.0;
+        self.brake = 0.0;
+        self.handbrake = false;
+        self.accumulator = 0.0;
+        self.powertrain.gear = 1;
+        self.powertrain.rpm = self.powertrain.idle_rpm;
+        self.powertrain.shift_timer = 0.0;
+        self.powertrain.direction_dwell = 0.0;
+        for w in self.wheels.iter_mut() {
+            w.reset_state();
+        }
+    }
 }
 
 /// 6-DOF Virtual IMU sensor mounted at the vehicle's Center of Gravity (CG).
@@ -94,6 +512,20 @@ pub struct ImuSensorData {
     pub current_surface: SurfaceType,
     /// Individual suspension compressions [FL, FR, RL, RR]
     pub suspension_compression: [f32; 4],
+    /// Vertical tyre load per corner (N)
+    pub wheel_load: [f32; 4],
+    /// Tyre slip angle per corner (deg)
+    pub slip_angle_deg: [f32; 4],
+    /// Tyre slip ratio per corner
+    pub slip_ratio: [f32; 4],
+    /// Chassis side-slip angle at the CG (deg)
+    pub body_slip_deg: f32,
+    pub engine_rpm: f32,
+    pub gear: String,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: bool,
+    pub steering_deg: f32,
 }
 
 /// Active camera mode (Wide-angle hood/bumper vs Chase camera).
@@ -110,204 +542,416 @@ pub struct VisualWheel {
 }
 
 // ---------------------------------------------------------------------------
-// Vehicle Physics System
+// Solver
 // ---------------------------------------------------------------------------
 
-pub fn vehicle_physics_system(
-    time: Res<Time>,
-    mut car_query: Query<(&mut Transform, &mut Vehicle)>,
-    mut wheel_query: Query<(&VisualWheel, &mut Transform), Without<Vehicle>>,
-) {
-    let dt = time.delta_seconds();
-    if dt <= 0.0 || dt > 0.1 {
+/// Ackermann geometry: the inner wheel of a turn runs at a larger angle so both
+/// front tyres share a common turn centre instead of fighting each other.
+fn apply_steering_geometry(car: &mut Vehicle) {
+    let s = car.steering_angle;
+    let (inner, outer) = if s.abs() > 1.0e-4 {
+        let radius = car.wheelbase / s.abs().tan();
+        let half_track = car.track_width * 0.5;
+        (
+            (car.wheelbase / (radius - half_track).max(0.35)).atan(),
+            (car.wheelbase / (radius + half_track)).atan(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    let sign = s.signum();
+    for w in car.wheels.iter_mut() {
+        if !w.is_front {
+            w.steer = 0.0;
+            continue;
+        }
+        // Positive steer angle turns left, so the left wheel is the inner one.
+        let magnitude = if w.is_left == (s > 0.0) { inner } else { outer };
+        w.steer = sign * magnitude;
+    }
+}
+
+/// Minimum time in gear after a shift, and how much of it is a torque cut.
+const SHIFT_LOCKOUT: f32 = 0.30;
+const SHIFT_CUT: f32 = 0.16;
+
+/// Advances the gearbox and returns per-wheel drive and brake torques (N m).
+fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4]) {
+    let wheel_radius = car.wheels[0].radius;
+    let pt = &mut car.powertrain;
+    pt.shift_timer = (pt.shift_timer - dt).max(0.0);
+
+    // Forward / reverse selection. In reverse the pedals swap roles, matching
+    // the "S = brake, then reverse" control scheme. The dwell means you have to
+    // keep asking once you're stopped, so a hard stop stays a hard stop.
+    const REVERSE_DWELL: f32 = 0.40;
+    let wants_opposite = if pt.gear == -1 {
+        car.throttle > 0.5 && v_fwd > -0.5
+    } else {
+        pt.gear >= 1 && car.brake > 0.5 && v_fwd < 0.5 && v_fwd > -2.0
+    };
+    pt.direction_dwell = if wants_opposite { pt.direction_dwell + dt } else { 0.0 };
+
+    if pt.direction_dwell > REVERSE_DWELL && pt.shift_timer <= 0.0 {
+        pt.gear = if pt.gear == -1 { 1 } else { -1 };
+        pt.shift_timer = SHIFT_LOCKOUT;
+        pt.direction_dwell = 0.0;
+    }
+
+    let (throttle, brake) = if pt.gear == -1 {
+        (car.brake, car.throttle)
+    } else {
+        (car.throttle, car.brake)
+    };
+
+    let total_ratio = pt.total_ratio();
+    let mean_spin =
+        0.25 * (car.wheels[0].spin + car.wheels[1].spin + car.wheels[2].spin + car.wheels[3].spin);
+    let shaft_rpm = mean_spin * total_ratio * 60.0 / (2.0 * PI);
+
+    // Auto clutch: fully locked once the driveline is spinning above idle,
+    // slipping (and holding the engine up at a launch speed) below that.
+    let lock = (shaft_rpm.abs() / (pt.idle_rpm * 1.45)).clamp(0.0, 1.0);
+    let launch_rpm = pt.idle_rpm + throttle * (pt.peak_torque_rpm * 0.85 - pt.idle_rpm);
+    let target_rpm =
+        (lock * shaft_rpm.abs() + (1.0 - lock) * launch_rpm).clamp(pt.idle_rpm, pt.redline_rpm + 300.0);
+    pt.rpm += (target_rpm - pt.rpm) * (1.0 - (-dt * 25.0).exp());
+
+    // Automatic gearbox. Shift decisions run off *road* speed rather than wheel
+    // speed: a wheelspinning launch pins the engine on the limiter (as it
+    // should) without the gearbox hunting up and down chasing the spin.
+    let road_rpm = (v_fwd.abs() / wheel_radius) * total_ratio.abs() * 60.0 / (2.0 * PI);
+    if pt.shift_timer <= 0.0 && pt.gear >= 1 {
+        if road_rpm > pt.redline_rpm * 0.92 && pt.gear < pt.top_gear() && throttle > 0.15 {
+            pt.gear += 1;
+            pt.shift_timer = SHIFT_LOCKOUT;
+        } else if road_rpm < 2500.0 && pt.gear > 1 {
+            pt.gear -= 1;
+            pt.shift_timer = SHIFT_LOCKOUT;
+        }
+    }
+
+    // Torque is cut only for the first part of the lockout; the rest is just a
+    // minimum time in gear.
+    let clutch = if pt.gear == 0 || pt.shift_timer > SHIFT_LOCKOUT - SHIFT_CUT {
+        0.0
+    } else {
+        lock.max(throttle.sqrt())
+    };
+
+    let crank_torque =
+        pt.engine_torque(pt.rpm) * throttle - pt.engine_drag(pt.rpm, throttle);
+    let axle_torque = crank_torque * pt.total_ratio() * pt.efficiency * clutch;
+
+    // Centre differential split, then a viscous LSD inside each axle and across
+    // the centre. Lifting a wheel or spinning one axle now actually costs drive.
+    let mut drive = [0.0_f32; 4];
+    drive[0] = axle_torque * pt.front_bias * 0.5;
+    drive[1] = drive[0];
+    drive[2] = axle_torque * (1.0 - pt.front_bias) * 0.5;
+    drive[3] = drive[2];
+
+    let front_lock =
+        ((car.wheels[1].spin - car.wheels[0].spin) * pt.lsd_axle).clamp(-pt.lsd_axle_max, pt.lsd_axle_max);
+    drive[0] += front_lock;
+    drive[1] -= front_lock;
+
+    let rear_lock =
+        ((car.wheels[3].spin - car.wheels[2].spin) * pt.lsd_axle).clamp(-pt.lsd_axle_max, pt.lsd_axle_max);
+    drive[2] += rear_lock;
+    drive[3] -= rear_lock;
+
+    let front_avg = 0.5 * (car.wheels[0].spin + car.wheels[1].spin);
+    let rear_avg = 0.5 * (car.wheels[2].spin + car.wheels[3].spin);
+    let centre_lock =
+        ((rear_avg - front_avg) * pt.lsd_centre).clamp(-pt.lsd_centre_max, pt.lsd_centre_max);
+    drive[0] += centre_lock * 0.5;
+    drive[1] += centre_lock * 0.5;
+    drive[2] -= centre_lock * 0.5;
+    drive[3] -= centre_lock * 0.5;
+
+    // Brakes: torque capacity per corner, applied later as a spin-arresting
+    // friction torque so lockup emerges instead of being scripted.
+    let total_brake = brake.clamp(0.0, 1.0) * car.brake_torque;
+    let mut brakes = [
+        total_brake * car.brake_bias * 0.5,
+        total_brake * car.brake_bias * 0.5,
+        total_brake * (1.0 - car.brake_bias) * 0.5,
+        total_brake * (1.0 - car.brake_bias) * 0.5,
+    ];
+    if car.handbrake {
+        brakes[2] += car.handbrake_torque * 0.5;
+        brakes[3] += car.handbrake_torque * 0.5;
+    }
+
+    (drive, brakes)
+}
+
+/// One fixed-step integration of the full vehicle. Pure data in / data out, so
+/// it can be exercised head-lessly by the tests below.
+pub fn step(car: &mut Vehicle, transform: &mut Transform, dt: f32) {
+    if dt <= 0.0 {
         return;
     }
 
-    let gravity = Vec3::new(0.0, -9.81, 0.0);
+    let rot = transform.rotation;
+    let pos = transform.translation;
+    let up = rot * Vec3::Y;
+    let forward = rot * Vec3::Z;
+    let vel = car.velocity;
+    let omega = car.angular_velocity;
 
-    for (mut transform, mut car) in car_query.iter_mut() {
-        car.prev_velocity = car.velocity;
+    apply_steering_geometry(car);
+    let v_fwd = vel.dot(forward);
+    let (drive_torque, brake_torque) = powertrain_step(car, v_fwd, dt);
 
-        // Query active surface friction at vehicle position
-        let current_surface = crate::track::get_surface_at(transform.translation.x, transform.translation.z);
-        let current_mu = current_surface.friction_coefficient();
+    let fz_ref = car.static_corner_load();
 
-        let car_steer = car.steering_angle;
-        let car_handbrake = car.handbrake;
-        let car_throttle = car.throttle;
-        let car_brake = car.brake;
+    // -- Pass 1: suspension geometry, so the anti-roll bars can see both sides.
+    let mut ground = [None; 4];
+    for i in 0..4 {
+        let w = car.wheels[i];
+        let mount = transform.transform_point(w.local_mount);
+        let g = sample_ground(mount.x, mount.z);
+        let cos_n = up.dot(g.normal).clamp(0.25, 1.0);
+        // Distance along the strut from the mount to the contact patch.
+        let gap = ((mount.y - g.height) * g.normal.y - w.radius) / cos_n;
+        let compression = (w.rest_length - gap).clamp(0.0, w.travel);
+        car.wheels[i].compression = compression;
+        car.wheels[i].grounded = compression > 0.0;
+        ground[i] = Some((mount, g));
+    }
 
-        // 4WD torque distribution: 45% Front, 55% Rear (Stable, controllable rally AWD)
-        let total_drive = car_throttle * car.drive_torque;
-        let brake_per_wheel = (car_brake * car.brake_torque) / 4.0;
+    let arb_front = (car.wheels[0].compression - car.wheels[1].compression) * car.arb_front;
+    let arb_rear = (car.wheels[2].compression - car.wheels[3].compression) * car.arb_rear;
 
-        // Sub-stepping for rock-solid numerical stability and zero suspension jitter
-        let substeps = 4;
-        let dt_sub = dt / substeps as f32;
+    let mut total_force = Vec3::new(0.0, -GRAVITY * car.mass, 0.0);
+    let mut total_torque = Vec3::ZERO;
 
-        for _sub in 0..substeps {
-            let rotation = transform.rotation;
-            let forward = rotation * Vec3::Z;
-            let right = rotation * Vec3::X;
-            let up = rotation * Vec3::Y;
+    // -- Pass 2: suspension loads and tyre forces.
+    for i in 0..4 {
+        let mut w = car.wheels[i];
+        let Some((mount, g)) = ground[i] else { continue };
 
-            let mut total_force = car.mass * gravity;
-            let mut total_torque = Vec3::ZERO;
+        if !w.grounded {
+            // Airborne: bleed the carcass deflection and let the wheel spin free
+            // against bearing drag only.
+            let decay = (-dt * 20.0).exp();
+            w.defl_lon *= decay;
+            w.defl_lat *= decay;
+            w.load = 0.0;
+            w.force_lon = 0.0;
+            w.force_lat = 0.0;
+            w.slip_ratio = 0.0;
+            w.slip_angle = 0.0;
+            let spin_change = drive_torque[i] / w.inertia * dt - w.spin * 0.4 * dt;
+            let mut spin = w.spin + spin_change;
+            let dw = brake_torque[i] / w.inertia * dt;
+            spin = if spin.abs() <= dw { 0.0 } else { spin - dw * spin.signum() };
+            w.spin = spin.clamp(-320.0, 320.0);
+            w.angular_rotation = (w.angular_rotation + w.spin * dt) % (2.0 * PI);
+            car.wheels[i] = w;
+            continue;
+        }
 
-            let car_pos = transform.translation;
-            let car_vel = car.velocity;
-            let car_ang_vel = car.angular_velocity;
+        let n = g.normal;
+        let contact = mount - up * (w.rest_length - w.compression + w.radius);
+        let arm = contact - pos;
+        let mount_arm = mount - pos;
+        let v_mount = vel + omega.cross(mount_arm);
 
-            // 1. Suspension Compression Pass
-            for i in 0..4 {
-                let mount_world = transform.transform_point(car.wheels[i].local_mount);
-                let ground_y = crate::track::get_track_height(mount_world.x, mount_world.z);
-                let hit_distance = mount_world.y - car.wheels[i].radius - ground_y;
-                let max_travel = car.wheels[i].rest_length;
+        // Damper velocity relative to the ground, including the rate at which
+        // the terrain itself rises under the wheel.
+        let terrain_rise = g.slope.x * v_mount.x + g.slope.y * v_mount.z;
+        let susp_vel = (v_mount - Vec3::Y * terrain_rise).dot(up);
+        let damping = if susp_vel < 0.0 { w.bump_damping } else { w.rebound_damping };
 
-                car.wheels[i].compression = if hit_distance < max_travel {
-                    (max_travel - hit_distance).clamp(0.0, max_travel)
-                } else {
-                    0.0
-                };
-            }
+        let bump_stop = (w.compression - w.travel * 0.82).max(0.0);
+        let mut fz = w.compression * w.spring - susp_vel * damping + bump_stop * bump_stop * 450_000.0;
 
-            // Anti-Roll Bars (ARB) stabilize chassis roll in sharp corners
-            let front_arb = (car.wheels[0].compression - car.wheels[1].compression) * 6000.0;
-            let rear_arb = (car.wheels[2].compression - car.wheels[3].compression) * 5000.0;
+        fz += match i {
+            0 => arb_front,
+            1 => -arb_front,
+            2 => arb_rear,
+            _ => -arb_rear,
+        };
+        let fz = fz.max(0.0);
+        w.load = fz;
 
-            // 2. Wheel Forces & Traction Pass
-            for i in 0..4 {
-                let wheel = &mut car.wheels[i];
-                let mount_world = transform.transform_point(wheel.local_mount);
-                let wheel_velocity = car_vel + car_ang_vel.cross(mount_world - car_pos);
+        // Contact-plane basis for this wheel.
+        let heading = Quat::from_axis_angle(up, w.steer) * forward;
+        let fwd_c = (heading - n * heading.dot(n)).normalize_or_zero();
+        let right_c = n.cross(fwd_c);
 
-                if wheel.compression > 0.0 {
-                    let susp_vel = wheel_velocity.dot(up);
-                    let mut normal_force_mag = (wheel.compression * wheel.spring_stiffness - susp_vel * wheel.damping).max(0.0);
+        let v_contact = vel + omega.cross(arm);
+        let v_lon = v_contact.dot(fwd_c);
+        let v_lat = v_contact.dot(right_c);
 
-                    // Apply Anti-Roll Bar load transfer
-                    if i == 0 { normal_force_mag = (normal_force_mag + front_arb).max(0.0); }
-                    if i == 1 { normal_force_mag = (normal_force_mag - front_arb).max(0.0); }
-                    if i == 2 { normal_force_mag = (normal_force_mag + rear_arb).max(0.0); }
-                    if i == 3 { normal_force_mag = (normal_force_mag - rear_arb).max(0.0); }
+        // Transient brush model. At speed this relaxes to the steady-state slip
+        // ratio / slip angle; near a standstill it integrates like a spring,
+        // which is what holds the car still instead of letting it buzz or creep.
+        let v_sx = w.spin * w.radius - v_lon;
+        let v_sy = -v_lat;
+        let decay = v_lon.abs() + RELAX_FLOOR;
+        w.defl_lon = (w.defl_lon + v_sx * dt) / (1.0 + decay / RELAX_LON * dt);
+        w.defl_lat = (w.defl_lat + v_sy * dt) / (1.0 + decay / RELAX_LAT * dt);
+        w.defl_lon = w.defl_lon.clamp(-RELAX_LON * DEFL_LIMIT, RELAX_LON * DEFL_LIMIT);
+        w.defl_lat = w.defl_lat.clamp(-RELAX_LAT * DEFL_LIMIT, RELAX_LAT * DEFL_LIMIT);
 
-                    let normal_force = up * normal_force_mag;
+        let kappa = w.defl_lon / RELAX_LON;
+        let tan_alpha = w.defl_lat / RELAX_LAT;
+        w.slip_ratio = kappa;
+        w.slip_angle = tan_alpha.atan();
 
-                    // Wheel steering orientation
-                    let wheel_rot = if wheel.is_front {
-                        Quat::from_axis_angle(up, car_steer)
-                    } else {
-                        Quat::IDENTITY
-                    };
-                    let wheel_forward = wheel_rot * forward;
-                    let wheel_right = wheel_rot * right;
+        let surface = g.surface;
+        let mu = surface.friction_coefficient()
+            * (1.0 - LOAD_SENSITIVITY * ((fz / fz_ref).clamp(0.0, 3.0) - 1.0)).clamp(0.55, 1.30);
 
-                    // Slip velocities along wheel coordinate axes
-                    let slip_lon = wheel_velocity.dot(wheel_forward);
-                    let slip_lat = wheel_velocity.dot(wheel_right);
+        // Combined slip: normalise each channel by its own peak, then run the
+        // resultant through one curve. The friction ellipse is implicit.
+        let sx = kappa / surface.peak_slip_ratio();
+        let sy = tan_alpha / surface.peak_tan_slip_angle();
+        let s = (sx * sx + sy * sy).sqrt();
+        let magnitude = mu * fz * surface.tire_curve().eval(s);
+        let (f_lon, f_lat) = if s > 1.0e-5 {
+            (magnitude * sx / s, magnitude * sy / s)
+        } else {
+            (0.0, 0.0)
+        };
+        w.force_lon = f_lon;
+        w.force_lat = f_lat;
 
-                    // Update wheel spin visual
-                    wheel.angular_rotation += (slip_lon / wheel.radius) * dt_sub;
+        // Wheel spin: drive torque against the tyre reaction and rolling drag,
+        // then brake torque applied as a friction clamp so it can lock but never
+        // drag the wheel backwards.
+        let rolling = -(w.spin * 5.0).tanh() * surface.rolling_resistance() * fz * w.radius;
+        let mut spin = w.spin + (drive_torque[i] - f_lon * w.radius + rolling) / w.inertia * dt;
+        let dw = brake_torque[i] / w.inertia * dt;
+        spin = if spin.abs() <= dw { 0.0 } else { spin - dw * spin.signum() };
+        w.spin = spin.clamp(-320.0, 320.0);
+        w.angular_rotation = (w.angular_rotation + w.spin * dt) % (2.0 * PI);
 
-                    // Peak friction budget (F_max = mu * F_N)
-                    let max_traction = current_mu * normal_force_mag;
+        // Forces act at the contact patch, not at the hub - that offset is what
+        // produces body roll, dive and squat.
+        let force = n * fz + fwd_c * f_lon + right_c * f_lat;
+        total_force += force;
+        total_torque += arm.cross(force);
 
-                    // Drive force based on front/rear torque bias (45% front, 55% rear)
-                    let wheel_drive = if wheel.is_front {
-                        total_drive * 0.45 * 0.5
-                    } else {
-                        total_drive * 0.55 * 0.5
-                    };
+        car.wheels[i] = w;
+    }
 
-                    // Longitudinal Force (Drive / Brake / Rolling resistance)
-                    let mut f_lon = wheel_drive - brake_per_wheel * slip_lon.signum();
-                    if car_handbrake && !wheel.is_front {
-                        // Rear handbrake lockup
-                        f_lon = -slip_lon.signum() * max_traction * 0.90;
-                    } else if car_throttle == 0.0 && car_brake == 0.0 {
-                        f_lon -= slip_lon * 25.0; // Gentle roll drag
-                    }
-                    f_lon = f_lon.clamp(-max_traction * 0.95, max_traction * 0.95);
+    // -- Aerodynamics.
+    let speed = vel.length();
+    if speed > 0.01 {
+        total_force += -vel * (0.5 * AIR_DENSITY * car.drag_area * speed);
+    }
+    let downforce = 0.5 * AIR_DENSITY * car.lift_area * speed * speed;
+    if downforce > 0.0 {
+        let half_wb = car.wheelbase * 0.5;
+        let front_arm = rot * Vec3::new(0.0, 0.0, half_wb);
+        let rear_arm = rot * Vec3::new(0.0, 0.0, -half_wb);
+        let f_front = Vec3::NEG_Y * (downforce * car.aero_balance);
+        let f_rear = Vec3::NEG_Y * (downforce * (1.0 - car.aero_balance));
+        total_force += f_front + f_rear;
+        total_torque += front_arm.cross(f_front) + rear_arm.cross(f_rear);
+    }
 
-                    // Dynamic Friction Circle: Available lateral traction is Pythagorean remainder
-                    // When throttle is lifted, f_lon drops to 0, immediately surging available steering grip to 100%!
-                    let avail_lat_traction = (max_traction * max_traction - f_lon * f_lon).max(0.0).sqrt();
-
-                    // Responsive Cornering Stiffness with smooth saturation
-                    let slip_angle = (-slip_lat).atan2(slip_lon.abs() + 0.4);
-                    let cornering_sat = (slip_angle * 12.0).tanh();
-                    let mut f_lat = avail_lat_traction * cornering_sat;
-
-                    // Handbrake releases rear lateral grip for intentional drift initiation
-                    if car_handbrake && !wheel.is_front {
-                        f_lat *= 0.28;
-                    }
-
-                    // Vector friction circle safety clamping
-                    let tire_force_mag = (f_lon * f_lon + f_lat * f_lat).sqrt();
-                    if tire_force_mag > max_traction && tire_force_mag > 1e-4 {
-                        let scale = max_traction / tire_force_mag;
-                        f_lon *= scale;
-                        f_lat *= scale;
-                    }
-
-                    let total_wheel_force = normal_force + (wheel_forward * f_lon) + (wheel_right * f_lat);
-
-                    total_force += total_wheel_force;
-                    total_torque += (mount_world - car_pos).cross(total_wheel_force);
-                }
-            }
-
-            // Linear Motion Integration
-            let linear_accel = total_force / car.mass;
-            car.velocity += linear_accel * dt_sub;
-            transform.translation += car.velocity * dt_sub;
-
-            // Angular Motion Integration (Inertia Box Tensor with balanced rally stability)
-            let w = 1.9; // width
-            let h = 0.7; // height
-            let l = 4.2; // length
-            let inertia = Vec3::new(
-                (car.mass / 12.0) * (h * h + l * l),
-                (car.mass / 12.0) * (w * w + l * l) * 0.85, // Stable yaw inertia
-                (car.mass / 12.0) * (w * w + h * h),
-            );
-            let angular_accel = total_torque / inertia;
-            car.angular_velocity += angular_accel * dt_sub;
-            car.angular_velocity *= (0.970_f32).powf(dt_sub * 60.0); // Natural stabilization damping
-
-            let rot_delta = Quat::from_scaled_axis(car.angular_velocity * dt_sub);
-            transform.rotation = (rot_delta * transform.rotation).normalize();
-
-            // Smooth terrain safety buffer
-            let ground_elevation = crate::track::get_track_height(transform.translation.x, transform.translation.z);
-            if transform.translation.y < ground_elevation + 0.15 {
-                transform.translation.y = ground_elevation + 0.15;
-                car.velocity.y = car.velocity.y.max(0.0);
-            }
+    // -- Chassis floor contact, so a bottomed-out car scrapes instead of being
+    //    teleported back above the terrain.
+    for (sx, sz) in [(0.92_f32, 2.05_f32), (-0.92, 2.05), (0.92, -2.05), (-0.92, -2.05)] {
+        let corner = transform.transform_point(Vec3::new(sx, -0.28, sz));
+        let h = crate::track::get_track_height(corner.x, corner.z);
+        if corner.y < h {
+            let arm = corner - pos;
+            let v_pt = vel + omega.cross(arm);
+            let fn_mag = ((h - corner.y) * 260_000.0 - v_pt.y * 9_000.0).max(0.0);
+            let tangential = v_pt - Vec3::Y * v_pt.y;
+            let friction = -tangential.normalize_or_zero() * fn_mag * 0.40;
+            let f = Vec3::Y * fn_mag + friction;
+            total_force += f;
+            total_torque += arm.cross(f);
         }
     }
 
-    // Update child visual wheels positions & rotations
-    for (vis_wheel, mut w_transform) in wheel_query.iter_mut() {
-        for (_, car) in car_query.iter() {
-            let wheel = &car.wheels[vis_wheel.wheel_index];
-            // Compression translates wheel up/down from mount; axle center sits at -(rest_length - compression)
-            let current_y = wheel.local_mount.y - (wheel.rest_length - wheel.compression);
-            w_transform.translation = Vec3::new(wheel.local_mount.x, current_y, wheel.local_mount.z);
+    // -- Integration.
+    let accel = total_force / car.mass;
+    car.linear_accel = accel;
+    car.velocity += accel * dt;
+    transform.translation += car.velocity * dt;
 
-            // Steering and spin rotation
-            // Cylinder base axis is Y; rotate 90 deg around Z so cylinder axle is along X
-            let base_orient = Quat::from_rotation_z(1.5707963_f32);
-            let steer_rot = if wheel.is_front {
-                Quat::from_rotation_y(car.steering_angle)
-            } else {
-                Quat::IDENTITY
-            };
-            let spin_rot = Quat::from_rotation_x(wheel.angular_rotation);
-            w_transform.rotation = steer_rot * spin_rot * base_orient;
+    // Rigid-body rotation solved in the body frame, including the gyroscopic
+    // term, so pitch/roll/yaw stay properly coupled during flicks and jumps.
+    let inv_rot = rot.inverse();
+    let w_body = inv_rot * car.angular_velocity;
+    // Small, physically motivated body-frame damping (aero yaw stability plus
+    // driveline and bushing losses). Nothing like the blanket velocity decay
+    // the previous model relied on to stay upright.
+    let damping = Vec3::new(60.0, 90.0 + 3.5 * speed, 60.0) * w_body;
+    let t_body = inv_rot * total_torque - damping;
+    let iw = car.inertia * w_body;
+    let angular_accel = (t_body - w_body.cross(iw)) / car.inertia;
+    let w_body = w_body + angular_accel * dt;
+    car.angular_velocity = rot * w_body;
+
+    let scaled_axis = car.angular_velocity * dt;
+    if scaled_axis.length_squared() > 1.0e-16 {
+        let delta = Quat::from_scaled_axis(scaled_axis);
+        transform.rotation = (delta * rot).normalize();
+    }
+
+    // Numerical safety net: never let a bad frame poison the whole session.
+    if !transform.translation.is_finite()
+        || !car.velocity.is_finite()
+        || !car.angular_velocity.is_finite()
+        || !transform.rotation.is_finite()
+    {
+        let ground = crate::track::get_track_height(0.0, -90.0);
+        *transform = Transform::from_xyz(0.0, ground + 0.55, -90.0);
+        car.reset();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bevy systems
+// ---------------------------------------------------------------------------
+
+pub fn vehicle_physics_system(time: Res<Time>, mut car_query: Query<(&mut Transform, &mut Vehicle)>) {
+    let frame_dt = time.delta_seconds();
+    if frame_dt <= 0.0 {
+        return;
+    }
+
+    for (mut transform, mut car) in car_query.iter_mut() {
+        car.accumulator = (car.accumulator + frame_dt).min(PHYSICS_DT * MAX_SUBSTEPS as f32);
+        while car.accumulator >= PHYSICS_DT {
+            car.accumulator -= PHYSICS_DT;
+            step(&mut car, &mut transform, PHYSICS_DT);
         }
+    }
+}
+
+/// Drives the visual wheel meshes from the solver state.
+pub fn wheel_visual_system(
+    car_query: Query<&Vehicle>,
+    mut wheel_query: Query<(&VisualWheel, &mut Transform), Without<Vehicle>>,
+) {
+    let Ok(car) = car_query.get_single() else {
+        return;
+    };
+
+    // Cylinder base axis is Y; rotate 90 deg about Z so the axle lies along X.
+    let base_orient = Quat::from_rotation_z(PI * 0.5);
+    for (vis_wheel, mut w_transform) in wheel_query.iter_mut() {
+        let wheel = &car.wheels[vis_wheel.wheel_index];
+        w_transform.translation = Vec3::new(
+            wheel.local_mount.x,
+            wheel.local_mount.y - (wheel.rest_length - wheel.compression),
+            wheel.local_mount.z,
+        );
+        w_transform.rotation = Quat::from_rotation_y(wheel.steer)
+            * Quat::from_rotation_x(wheel.angular_rotation)
+            * base_orient;
     }
 }
 
@@ -316,36 +960,411 @@ pub fn vehicle_physics_system(
 // ---------------------------------------------------------------------------
 
 pub fn imu_sensor_system(
-    time: Res<Time>,
     car_query: Query<(&Transform, &Vehicle)>,
     mut sensor_data: ResMut<ImuSensorData>,
 ) {
-    let dt = time.delta_seconds();
-    if dt <= 0.0 {
-        return;
-    }
-
     for (transform, car) in car_query.iter() {
-        let rotation = transform.rotation;
-        let inv_rot = rotation.inverse();
+        let inv_rot = transform.rotation.inverse();
 
-        // Specific Force = a_linear - g_world (Standard strapdown accelerometer reading)
-        let linear_accel_world = (car.velocity - car.prev_velocity) / dt;
-        let gravity_world = Vec3::new(0.0, -9.81, 0.0);
-        let specific_force_world = linear_accel_world - gravity_world;
+        // Specific force = a - g, taken straight from the solver's force sum so
+        // the trace is clean instead of being differentiated from velocity.
+        let specific_force_world = car.linear_accel - Vec3::new(0.0, -GRAVITY, 0.0);
 
-        // Transform into local CG body frame: X = Right, Y = Up, Z = Forward
         sensor_data.accel_body = inv_rot * specific_force_world;
         sensor_data.gyro_body = inv_rot * car.angular_velocity;
         sensor_data.speed_kmh = car.velocity.length() * 3.6;
-        sensor_data.lateral_g = sensor_data.accel_body.x / 9.81;
-        sensor_data.longitudinal_g = sensor_data.accel_body.z / 9.81;
+        sensor_data.lateral_g = sensor_data.accel_body.x / GRAVITY;
+        sensor_data.longitudinal_g = sensor_data.accel_body.z / GRAVITY;
 
-        // Track surface lookup
-        sensor_data.current_surface = crate::track::get_surface_at(transform.translation.x, transform.translation.z);
+        sensor_data.current_surface =
+            crate::track::get_surface_at(transform.translation.x, transform.translation.z);
 
         for i in 0..4 {
             sensor_data.suspension_compression[i] = car.wheels[i].compression;
+            sensor_data.wheel_load[i] = car.wheels[i].load;
+            sensor_data.slip_angle_deg[i] = car.wheels[i].slip_angle.to_degrees();
+            sensor_data.slip_ratio[i] = car.wheels[i].slip_ratio;
         }
+
+        let body_vel = inv_rot * car.velocity;
+        sensor_data.body_slip_deg = if body_vel.length() > 0.5 {
+            (-body_vel.x).atan2(body_vel.z).to_degrees()
+        } else {
+            0.0
+        };
+
+        sensor_data.engine_rpm = car.powertrain.rpm;
+        sensor_data.gear = car.powertrain.gear_label();
+        sensor_data.throttle = car.throttle;
+        sensor_data.brake = car.brake;
+        sensor_data.handbrake = car.handbrake;
+        sensor_data.steering_deg = car.steering_angle.to_degrees();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START_Z: f32 = -90.0;
+
+    fn spawn() -> (Vehicle, Transform) {
+        let ground = crate::track::get_track_height(0.0, START_Z);
+        (
+            Vehicle::rally_default(),
+            Transform::from_xyz(0.0, ground + 0.55, START_Z),
+        )
+    }
+
+    fn run(car: &mut Vehicle, tr: &mut Transform, seconds: f32) {
+        let steps = (seconds / PHYSICS_DT).round() as usize;
+        for _ in 0..steps {
+            step(car, tr, PHYSICS_DT);
+        }
+    }
+
+    #[test]
+    fn tire_curve_peaks_at_unit_slip() {
+        for slide in [0.72_f32, 0.87, 0.93] {
+            let curve = TireCurve::new(slide, 0.38);
+            assert!((curve.eval(1.0) - 1.0).abs() < 0.01, "peak {}", curve.eval(1.0));
+            assert!(curve.eval(0.5) < curve.eval(1.0));
+            assert!(curve.eval(3.0) < curve.eval(1.0), "no fall-off past the peak");
+            assert!((curve.eval(400.0) - slide).abs() < 0.02, "slide plateau");
+        }
+    }
+
+    #[test]
+    fn settles_at_rest_without_creeping() {
+        let (mut car, mut tr) = spawn();
+        run(&mut car, &mut tr, 4.0);
+
+        assert!(tr.translation.is_finite());
+        assert!(
+            car.velocity.length() < 0.05,
+            "car should sit still, |v| = {}",
+            car.velocity.length()
+        );
+        assert!(
+            car.angular_velocity.length() < 0.05,
+            "car should not rock, |w| = {}",
+            car.angular_velocity.length()
+        );
+
+        let ground = crate::track::get_track_height(tr.translation.x, tr.translation.z);
+        let ride = tr.translation.y - ground;
+        assert!(ride > 0.35 && ride < 0.65, "ride height {ride}");
+
+        // Static load should be shared roughly evenly across the four corners.
+        let total: f32 = car.wheels.iter().map(|w| w.load).sum();
+        let weight = car.mass * GRAVITY;
+        assert!(
+            (total - weight).abs() / weight < 0.05,
+            "supported load {total} vs weight {weight}"
+        );
+    }
+
+    #[test]
+    fn reaches_100_kmh_in_a_plausible_time() {
+        let (mut car, mut tr) = spawn();
+        car.throttle = 1.0;
+
+        let mut elapsed = 0.0_f32;
+        let mut time_to_100 = None;
+        while elapsed < 15.0 {
+            step(&mut car, &mut tr, PHYSICS_DT);
+            elapsed += PHYSICS_DT;
+            if car.velocity.length() * 3.6 >= 100.0 {
+                time_to_100 = Some(elapsed);
+                break;
+            }
+        }
+
+        let t = time_to_100.expect("never reached 100 km/h under full throttle");
+        assert!(t > 2.5 && t < 9.0, "0-100 km/h took {t} s");
+        assert!(car.powertrain.gear >= 2, "gearbox never upshifted");
+    }
+
+    #[test]
+    fn brakes_to_a_stop_at_about_one_g() {
+        let (mut car, mut tr) = spawn();
+        let forward = tr.rotation * Vec3::Z;
+        car.velocity = forward * 25.0;
+        car.powertrain.gear = 3;
+        for w in car.wheels.iter_mut() {
+            w.spin = 25.0 / w.radius;
+        }
+        run(&mut car, &mut tr, 0.2); // let the suspension settle
+
+        let start = tr.translation;
+        car.brake = 1.0;
+        car.throttle = 0.0;
+
+        let mut elapsed = 0.0_f32;
+        while elapsed < 12.0 && car.velocity.length() > 0.4 {
+            step(&mut car, &mut tr, PHYSICS_DT);
+            elapsed += PHYSICS_DT;
+        }
+
+        assert!(car.velocity.length() <= 0.4, "car never stopped");
+        let distance = (tr.translation - start).length();
+        assert!(distance > 20.0 && distance < 60.0, "braking distance {distance} m");
+
+        // And it must stay stopped rather than buzzing back and forth. Hold the
+        // brake a moment longer the way a driver would, then come off it.
+        run(&mut car, &mut tr, 0.3);
+        car.brake = 0.0;
+
+        let a = tr.translation;
+        run(&mut car, &mut tr, 1.0);
+        let b = tr.translation;
+        run(&mut car, &mut tr, 2.0);
+        let c = tr.translation;
+
+        assert!(
+            car.velocity.length() < 0.05,
+            "residual creep {} m/s",
+            car.velocity.length()
+        );
+        // Whatever settling happens must die out, not continue as steady creep.
+        let first = (b - a).length();
+        let rest = (c - b).length();
+        assert!(first < 0.35, "settled {first} m in the first second");
+        assert!(rest < first * 0.35, "still drifting: {first} m then {rest} m");
+    }
+
+    #[test]
+    fn reverse_needs_a_deliberate_hold() {
+        let (mut car, mut tr) = spawn();
+        run(&mut car, &mut tr, 1.0);
+
+        // A brief dab of brake at a standstill must not select reverse.
+        car.brake = 1.0;
+        let start = tr.translation;
+        run(&mut car, &mut tr, 0.3);
+        assert_eq!(car.powertrain.gear, 1, "reverse engaged far too eagerly");
+        assert!(
+            (tr.translation - start).length() < 0.1,
+            "car moved while stopped on the brakes"
+        );
+
+        // Keep asking and it does engage, and reverses under control.
+        run(&mut car, &mut tr, 2.5);
+        assert_eq!(car.powertrain.gear, -1, "reverse never engaged");
+        let v_fwd = car.velocity.dot(tr.rotation * Vec3::Z);
+        assert!(v_fwd < -1.0, "not reversing (v_fwd = {v_fwd})");
+        assert!(v_fwd > -20.0, "reverse is geared absurdly long ({v_fwd} m/s)");
+
+        // Throttle brings it back to a forward gear.
+        car.brake = 0.0;
+        car.throttle = 1.0;
+        run(&mut car, &mut tr, 3.0);
+        assert_eq!(car.powertrain.gear.signum(), 1, "never returned to forward");
+    }
+
+    #[test]
+    fn cornering_stays_inside_the_friction_limit() {
+        let (mut car, mut tr) = spawn();
+        car.throttle = 0.35;
+        run(&mut car, &mut tr, 4.0);
+
+        car.steering_angle = 0.16;
+        let mut peak_lat = 0.0_f32;
+        for _ in 0..(3.0 / PHYSICS_DT) as usize {
+            step(&mut car, &mut tr, PHYSICS_DT);
+            let lat = (tr.rotation.inverse() * car.linear_accel).x.abs();
+            peak_lat = peak_lat.max(lat);
+        }
+
+        assert!(peak_lat > 2.0, "barely turned, peak lateral {peak_lat} m/s^2");
+        assert!(
+            peak_lat < 1.45 * GRAVITY,
+            "exceeded the friction budget, {peak_lat} m/s^2"
+        );
+        assert!(car.angular_velocity.y.abs() > 0.05, "no yaw response");
+    }
+
+    #[test]
+    fn handbrake_locks_the_rear_axle() {
+        let (mut car, mut tr) = spawn();
+        car.throttle = 1.0;
+        run(&mut car, &mut tr, 4.0);
+
+        car.throttle = 0.0;
+        car.handbrake = true;
+        run(&mut car, &mut tr, 0.5);
+
+        assert!(car.velocity.length() > 5.0, "test needs the car still moving");
+        assert!(
+            car.wheels[2].spin.abs() < 2.0 && car.wheels[3].spin.abs() < 2.0,
+            "rear wheels not locked: {} / {}",
+            car.wheels[2].spin,
+            car.wheels[3].spin
+        );
+        assert!(
+            car.wheels[2].slip_ratio < -0.5,
+            "locked rear should show large negative slip ratio"
+        );
+    }
+
+    #[test]
+    fn body_rolls_and_dives_under_load() {
+        let (mut car, mut tr) = spawn();
+        car.throttle = 0.4;
+        run(&mut car, &mut tr, 3.0);
+
+        let level_split = (car.wheels[0].load - car.wheels[1].load).abs();
+
+        // Track peaks rather than the end state: the car builds enough speed to
+        // run wide off the straight, and a wheel in the air would read zero.
+        car.steering_angle = 0.14;
+        let mut peak_split = 0.0_f32;
+        let mut peak_roll = 0.0_f32;
+        for _ in 0..(1.5 / PHYSICS_DT) as usize {
+            step(&mut car, &mut tr, PHYSICS_DT);
+            if car.wheels.iter().all(|w| w.grounded) {
+                peak_split = peak_split.max((car.wheels[0].load - car.wheels[1].load).abs());
+                peak_roll = peak_roll.max((tr.rotation * Vec3::X).y.asin().abs());
+            }
+        }
+
+        assert!(
+            peak_split > level_split + 500.0,
+            "no lateral load transfer: {level_split} -> {peak_split}"
+        );
+        assert!(peak_roll > 0.005, "chassis did not roll at all ({peak_roll} rad)");
+        assert!(peak_roll < 0.25, "chassis rolled implausibly far ({peak_roll} rad)");
+    }
+
+    /// Not an assertion - a dyno sheet. Run with:
+    /// `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn characterisation_report() {
+        // Acceleration sweep.
+        let (mut car, mut tr) = spawn();
+        car.throttle = 1.0;
+        let mut t = 0.0_f32;
+        let (mut t60, mut t100, mut t160) = (None, None, None);
+        let mut shifts = Vec::new();
+        let mut last_gear = car.powertrain.gear;
+        while t < 40.0 {
+            step(&mut car, &mut tr, PHYSICS_DT);
+            t += PHYSICS_DT;
+            let kmh = car.velocity.length() * 3.6;
+            if t60.is_none() && kmh >= 60.0 {
+                t60 = Some(t);
+            }
+            if t100.is_none() && kmh >= 100.0 {
+                t100 = Some(t);
+            }
+            if t160.is_none() && kmh >= 160.0 {
+                t160 = Some(t);
+            }
+            if car.powertrain.gear != last_gear {
+                shifts.push((car.powertrain.gear, kmh));
+                last_gear = car.powertrain.gear;
+            }
+        }
+        println!("--- acceleration (asphalt, standing start) ---");
+        println!("  0-60  km/h : {:?}", t60);
+        println!("  0-100 km/h : {:?}", t100);
+        println!("  0-160 km/h : {:?}", t160);
+        println!("  terminal   : {:.1} km/h @ {:.0} rpm in gear {}",
+            car.velocity.length() * 3.6, car.powertrain.rpm, car.powertrain.gear);
+        println!("  upshifts   : {:?}", shifts);
+
+        // Braking from 100 km/h.
+        let (mut car, mut tr) = spawn();
+        car.powertrain.gear = 4;
+        car.velocity = (tr.rotation * Vec3::Z) * 27.78;
+        for w in car.wheels.iter_mut() {
+            w.spin = 27.78 / w.radius;
+        }
+        run(&mut car, &mut tr, 0.3);
+        let start = tr.translation;
+        car.brake = 1.0;
+        let mut t = 0.0_f32;
+        let mut peak_decel = 0.0_f32;
+        while t < 10.0 && car.velocity.length() > 0.3 {
+            step(&mut car, &mut tr, PHYSICS_DT);
+            t += PHYSICS_DT;
+            peak_decel = peak_decel.max((tr.rotation.inverse() * car.linear_accel).z.abs());
+        }
+        println!("--- braking, 100 km/h to rest (asphalt) ---");
+        println!("  distance   : {:.1} m in {:.2} s", (tr.translation - start).length(), t);
+        println!("  peak decel : {:.2} G", peak_decel / GRAVITY);
+        println!("  front slip ratio at lockup: {:+.2}", car.wheels[0].slip_ratio);
+
+        // Steady-state cornering on each surface. Positions sit on the relevant
+        // stretch of centreline, with a yaw that points down the track.
+        let sites = [
+            ("asphalt ", 0.0_f32, -90.0_f32, 0.0_f32, 24.0_f32),
+            ("gravel  ", 175.0, 55.0, -2.96, 16.0),
+            ("snow/ice", 65.0, -75.0, -2.46, 10.0),
+        ];
+        for (name, x, z, yaw, entry) in sites {
+            let ground = crate::track::get_track_height(x, z);
+            let mut car = Vehicle::rally_default();
+            let mut tr = Transform::from_xyz(x, ground + 0.55, z)
+                .with_rotation(Quat::from_rotation_y(yaw));
+            car.powertrain.gear = 3;
+            car.velocity = (tr.rotation * Vec3::Z) * entry;
+            for w in car.wheels.iter_mut() {
+                w.spin = entry / w.radius;
+            }
+            run(&mut car, &mut tr, 0.5);
+            let entry_kmh = car.velocity.length() * 3.6;
+            car.throttle = 0.20;
+            car.steering_angle = 0.20;
+            let mut peak = 0.0_f32;
+            let mut peak_slip = 0.0_f32;
+            for _ in 0..(2.0 / PHYSICS_DT) as usize {
+                step(&mut car, &mut tr, PHYSICS_DT);
+                peak = peak.max((tr.rotation.inverse() * car.linear_accel).x.abs());
+                let bv = tr.rotation.inverse() * car.velocity;
+                if bv.length() > 1.0 {
+                    peak_slip = peak_slip.max((-bv.x).atan2(bv.z).to_degrees().abs());
+                }
+            }
+            let surface = crate::track::get_surface_at(tr.translation.x, tr.translation.z);
+            println!("--- cornering on {name} (entry {entry_kmh:5.1} km/h) ---");
+            println!("  peak lateral         : {:.2} G", peak / GRAVITY);
+            println!("  peak body slip angle : {peak_slip:.1} deg");
+            println!("  exit speed / surface : {:.1} km/h, {}",
+                car.velocity.length() * 3.6, surface.label());
+        }
+    }
+
+    #[test]
+    fn stays_finite_under_abusive_input() {
+        let (mut car, mut tr) = spawn();
+        let mut seed = 0x1234_5678_u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+
+        for frame in 0..(30.0 / PHYSICS_DT) as usize {
+            if frame % 40 == 0 {
+                car.throttle = if rnd() > 0.4 { 1.0 } else { 0.0 };
+                car.brake = if rnd() > 0.7 { 1.0 } else { 0.0 };
+                car.handbrake = rnd() > 0.85;
+                car.steering_angle = (rnd() - 0.5) * 1.1;
+            }
+            step(&mut car, &mut tr, PHYSICS_DT);
+        }
+
+        assert!(tr.translation.is_finite() && car.velocity.is_finite());
+        assert!(car.angular_velocity.is_finite() && tr.rotation.is_finite());
+        assert!(
+            car.velocity.length() < 120.0,
+            "runaway speed {}",
+            car.velocity.length()
+        );
     }
 }
