@@ -688,6 +688,33 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     (drive, brakes)
 }
 
+/// Maximum road-wheel steer angle at parking speed (~34 deg).
+pub const MAX_STEER_LOCK: f32 = 0.60;
+/// Steering rack speed, rad/s of road-wheel angle.
+pub const STEER_RATE: f32 = 2.6;
+/// Faster return to centre than turn-in - that asymmetry is what makes catching
+/// a slide feel natural on a keyboard.
+pub const STEER_RETURN_RATE: f32 = 4.5;
+
+/// Drives the steering rack from a normalised input in `[-1, 1]`, positive left.
+///
+/// Speed-sensitive lock (full lock while manoeuvring, wound back to a realistic
+/// road-wheel angle as speed builds) plus the asymmetric slew rate. Every
+/// controller goes through here - keyboard and policy alike - so an agent
+/// inhabits exactly the vehicle a human does instead of writing the road-wheel
+/// angle directly and getting dynamics no driver could produce.
+pub fn apply_steer_input(car: &mut Vehicle, input: f32, dt: f32) {
+    let speed_mps = car.velocity.length();
+    let max_steer = MAX_STEER_LOCK / (1.0 + (speed_mps / 26.0).powf(1.5));
+
+    let target = input.clamp(-1.0, 1.0) * max_steer;
+    let returning =
+        target.abs() < car.steering_angle.abs() || target * car.steering_angle < 0.0;
+    let rate = if returning { STEER_RETURN_RATE } else { STEER_RATE };
+    let delta = (target - car.steering_angle).clamp(-rate * dt, rate * dt);
+    car.steering_angle = (car.steering_angle + delta).clamp(-max_steer, max_steer);
+}
+
 /// One fixed-step integration of the full vehicle. Pure data in / data out —
 /// the world arrives as a `&Track` argument rather than a global, so this can be
 /// exercised head-lessly by the tests below and stepped across many independent

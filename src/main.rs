@@ -1,3 +1,7 @@
+/// Headless training environment. The game binary does not drive it yet - it
+/// exists for the RL work - so the module carries an allow until that lands.
+#[allow(dead_code)]
+mod env;
 mod physics;
 mod track;
 mod ui;
@@ -13,12 +17,6 @@ pub struct FollowCamera;
 
 #[derive(Component)]
 pub struct HoodCamera;
-
-/// Maximum road-wheel steer angle at parking speed (~34 deg).
-const MAX_STEER_LOCK: f32 = 0.60;
-/// Steering rack speed, rad/s of road-wheel angle.
-const STEER_RATE: f32 = 2.6;
-const STEER_RETURN_RATE: f32 = 4.5;
 
 fn main() {
     App::new()
@@ -207,11 +205,6 @@ fn vehicle_input_system(
             continue;
         }
 
-        // Speed-sensitive steering lock: full lock while manoeuvring, wound back
-        // to a realistic road-wheel angle as speed builds.
-        let speed_mps = car.velocity.length();
-        let max_steer = MAX_STEER_LOCK / (1.0 + (speed_mps / 26.0).powf(1.5));
-
         let mut input = 0.0_f32;
         if keyboard.pressed(KeyCode::KeyA) || keyboard.pressed(KeyCode::ArrowLeft) {
             input += 1.0;
@@ -219,15 +212,7 @@ fn vehicle_input_system(
         if keyboard.pressed(KeyCode::KeyD) || keyboard.pressed(KeyCode::ArrowRight) {
             input -= 1.0;
         }
-
-        // Rate-limited steering, with a faster return to centre than turn-in -
-        // that asymmetry is what makes catching a slide feel natural on a keyboard.
-        let target = input * max_steer;
-        let returning = target.abs() < car.steering_angle.abs()
-            || target * car.steering_angle < 0.0;
-        let rate = if returning { STEER_RETURN_RATE } else { STEER_RATE };
-        let delta = (target - car.steering_angle).clamp(-rate * dt, rate * dt);
-        car.steering_angle = (car.steering_angle + delta).clamp(-max_steer, max_steer);
+        apply_steer_input(&mut car, input, dt);
 
         // Throttle & Brake
         car.throttle = if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
