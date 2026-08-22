@@ -1,0 +1,17 @@
+[package]
+name = "driftmaster"
+version = "0.1.0"
+edition = "2021"
+authors = ["DriftMaster Team"]
+description = "3D 4WD Rallycross Simulation with Raycast Suspension, Friction Circle Traction, Mixed Surfaces, and 6-DOF IMU Telemetry in Bevy"
+
+[dependencies]
+bevy = { version = "0.14", default-features = true }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

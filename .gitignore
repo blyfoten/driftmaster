@@ -1,0 +1,26 @@
+# Rust target build directory
+/target/
+**/*.rs.bk
+*.pdb
+
+# Operating System artifacts
+.DS_Store
+Thumbs.db
+ehthumbs.db
+[Dd]esktop.ini
+
+# IDE and Editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Web / Node dependencies
+node_modules/
+dist/
+.env
+
+# Logs and scratch files
+*.log
+scratch/

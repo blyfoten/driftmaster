@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DriftMaster: 3D 4WD Rallycross Sim & 6-DOF IMU Telemetry</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,400;0,600;0,700;1,700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <!-- Cyber Telemetry Overlay -->
+  <div id="hud-container">
+    <!-- Top Left: 6-DOF IMU Telemetry Readout -->
+    <div class="hud-panel telemetry-card" id="telemetry-panel">
+      <div class="panel-header">
+        <span class="live-dot"></span>
+        <span class="panel-title">6-DOF IMU SENSOR [CG MOUNT]</span>
+        <span class="status-badge">1000 Hz</span>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="grid-section">
+          <div class="section-label">SPECIFIC FORCE (ACCEL BODY)</div>
+          <div class="data-row">
+            <span class="data-name">Ax <small>Lateral</small></span>
+            <span class="data-value" id="val-ax">+0.00 m/s²</span>
+            <span class="data-g" id="val-ax-g">(+0.00 G)</span>
+          </div>
+          <div class="data-row">
+            <span class="data-name">Ay <small>Vertical</small></span>
+            <span class="data-value" id="val-ay">+9.81 m/s²</span>
+            <span class="data-g" id="val-ay-g">(+1.00 G)</span>
+          </div>
+          <div class="data-row">
+            <span class="data-name">Az <small>Longitudinal</small></span>
+            <span class="data-value" id="val-az">+0.00 m/s²</span>
+            <span class="data-g" id="val-az-g">(+0.00 G)</span>
+          </div>
+        </div>
+
+        <div class="grid-section">
+          <div class="section-label">ANGULAR VELOCITY (GYRO BODY)</div>
+          <div class="data-row">
+            <span class="data-name">Gx <small>Pitch Rate</small></span>
+            <span class="data-value" id="val-gx">+0.00 rad/s</span>
+          </div>
+          <div class="data-row">
+            <span class="data-name">Gy <small>Yaw Rate</small></span>
+            <span class="data-value" id="val-gy">+0.00 rad/s</span>
+          </div>
+          <div class="data-row">
+            <span class="data-name">Gz <small>Roll Rate</small></span>
+            <span class="data-value" id="val-gz">+0.00 rad/s</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Suspension Compression Bar Indicators -->
+      <div class="suspension-section">
+        <div class="section-label">SUSPENSION COMPRESSION (RAYCAST)</div>
+        <div class="suspension-bars">
+          <div class="susp-corner"><span class="wheel-lbl">FL</span><div class="bar-bg"><div class="bar-fill" id="bar-fl"></div></div></div>
+          <div class="susp-corner"><span class="wheel-lbl">FR</span><div class="bar-bg"><div class="bar-fill" id="bar-fr"></div></div></div>
+          <div class="susp-corner"><span class="wheel-lbl">RL</span><div class="bar-bg"><div class="bar-fill" id="bar-rl"></div></div></div>
+          <div class="susp-corner"><span class="wheel-lbl">RR</span><div class="bar-bg"><div class="bar-fill" id="bar-rr"></div></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Top Right: G-G Diagram (Friction Circle & Lateral/Longitudinal Forces) -->
+    <div class="hud-panel gg-card">
+      <div class="panel-header">
+        <span class="panel-title">G-G ACCELERATION DIAGRAM</span>
+      </div>
+      <div class="canvas-wrapper">
+        <canvas id="gg-canvas" width="160" height="160"></canvas>
+      </div>
+      <div class="gg-labels">
+        <span>-1.5G</span>
+        <span>LATERAL / LONGITUDINAL</span>
+        <span>+1.5G</span>
+      </div>
+    </div>
+
+    <!-- Bottom Center: Speedometer & Surface Friction HUD -->
+    <div class="hud-panel speed-card" id="speed-panel">
+      <div class="speed-readout">
+        <span class="speed-num" id="val-speed">0</span>
+        <span class="speed-unit">KM/H</span>
+      </div>
+
+      <div class="surface-badge" id="surface-badge">
+        <span class="surface-icon" id="surface-icon">🏁</span>
+        <div class="surface-info">
+          <span class="surface-name" id="surface-name">ASPHALT (DRY)</span>
+          <span class="surface-mu" id="surface-mu">COEFFICIENT μ = 1.05</span>
+        </div>
+      </div>
+
+      <div class="traction-meter">
+        <div class="meter-track">
+          <div class="meter-bar" id="traction-bar"></div>
+        </div>
+        <span class="meter-label">TIRE GRIP RESERVE</span>
+      </div>
+    </div>
+
+    <!-- Bottom Left: Controls Legend -->
+    <div class="hud-panel controls-card">
+      <div class="control-row"><kbd>W</kbd> / <kbd>▲</kbd> <span>Throttle</span></div>
+      <div class="control-row"><kbd>S</kbd> / <kbd>▼</kbd> <span>Brake / Reverse</span></div>
+      <div class="control-row"><kbd>A</kbd> <kbd>D</kbd> / <kbd>◄</kbd> <kbd>►</kbd> <span>Steering</span></div>
+      <div class="control-row"><kbd>SPACE</kbd> <span>Handbrake</span></div>
+      <div class="control-row"><kbd>C</kbd> <span>Toggle Camera (<span id="cam-name">105° Hood</span>)</span></div>
+      <div class="control-row"><kbd>R</kbd> <span>Reset Vehicle</span></div>
+    </div>
+
+    <!-- Surface Mini-Map Ribbon on Right -->
+    <div class="hud-panel track-ribbon-card">
+      <div class="ribbon-title">TRACK ELEVATION & SURFACES</div>
+      <div class="track-segments-list">
+        <div class="seg-item seg-asphalt" id="seg-0"><span>ASPHALT (μ=1.05)</span></div>
+        <div class="seg-item seg-gravel" id="seg-1"><span>GRAVEL (μ=0.60)</span></div>
+        <div class="seg-item seg-snow" id="seg-2"><span>SNOW/ICE (μ=0.18)</span></div>
+        <div class="seg-item seg-gravel" id="seg-3"><span>GRAVEL (μ=0.60)</span></div>
+        <div class="seg-item seg-asphalt" id="seg-4"><span>ASPHALT (μ=1.05)</span></div>
+      </div>
+      <div class="car-progress-tracker" id="car-tracker"></div>
+    </div>
+  </div>
+
+  <!-- Three.js CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>
