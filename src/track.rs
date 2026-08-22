@@ -120,6 +120,33 @@ pub struct GroundSample {
     pub surface: SurfaceType,
 }
 
+/// A point on the lap, plus where a queried world position sits relative to it.
+///
+/// This is the observation primitive for a driving policy: progress round the
+/// lap, cross-track error, and the shape of the road. Angles and offsets use one
+/// convention throughout - **positive is to the left of the direction of
+/// travel**, matching the sign of the vehicle's steering angle - so a positive
+/// `lateral` (car is left of centre) is corrected by negative steering.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct TrackPoint {
+    /// Arc length along the centreline (m), in `[0, length)`.
+    pub s: f32,
+    /// Centreline position at `s`, including elevation.
+    pub pos: Vec3,
+    /// Unit tangent in the XZ plane - the direction of travel.
+    pub tangent: Vec2,
+    /// Signed curvature (1/m); positive where the road turns left.
+    pub curvature: f32,
+    /// Road width at `s` (m).
+    pub width: f32,
+    /// Surface at `s`.
+    pub surface: SurfaceType,
+    /// Signed lateral offset of the queried point from the centreline (m),
+    /// positive to the left of travel. Always zero from [`Track::at_s`].
+    pub lateral: f32,
+}
+
 /// An owned, self-contained circuit: the sampled centreline plus the uniform
 /// grid index over it.
 ///
@@ -134,6 +161,17 @@ pub struct Track {
     nx: usize,
     nz: usize,
     buckets: Vec<Vec<u32>>,
+
+    /// Cumulative arc length at each node (m): centreline distance from node 0.
+    cum_s: Vec<f32>,
+    /// Length of the segment leaving each node (m).
+    seg_len: Vec<f32>,
+    /// Unit tangent of the segment leaving each node, in the XZ plane.
+    tangents: Vec<Vec2>,
+    /// Signed curvature at each node (1/m), positive when turning left.
+    curvature: Vec<f32>,
+    /// Total closed-loop centreline length (m).
+    length: f32,
 }
 
 impl Default for Track {
@@ -188,7 +226,55 @@ impl Track {
             }
         }
 
-        Track { nodes, min_x, min_z, nx, nz, buckets }
+        // Arc length, tangents and signed curvature along the closed loop.
+        // These are what a driving policy actually observes: how far round the
+        // lap it is, which way the road turns next, and how hard.
+        let mut seg_len = Vec::with_capacity(count);
+        let mut tangents = Vec::with_capacity(count);
+        for i in 0..count {
+            let a = nodes[i].pos;
+            let b = nodes[(i + 1) % count].pos;
+            let d = Vec2::new(b.x - a.x, b.z - a.z);
+            let len = d.length();
+            seg_len.push(len);
+            tangents.push(if len > 1e-6 { d / len } else { Vec2::new(0.0, 1.0) });
+        }
+
+        let mut cum_s = Vec::with_capacity(count);
+        let mut acc = 0.0_f32;
+        for &l in &seg_len {
+            cum_s.push(acc);
+            acc += l;
+        }
+        let length = acc;
+
+        // Curvature at a node from the turn between the two segments meeting
+        // there, spread over the arc length that turn occupies. Positive is a
+        // left turn, matching the sign convention of the steering angle.
+        let mut curvature = Vec::with_capacity(count);
+        for i in 0..count {
+            let prev = (i + count - 1) % count;
+            let t_in = tangents[prev];
+            let t_out = tangents[i];
+            let left = Vec2::new(t_in.y, -t_in.x);
+            let dtheta = t_out.dot(left).atan2(t_out.dot(t_in));
+            let ds = 0.5 * (seg_len[prev] + seg_len[i]);
+            curvature.push(if ds > 1e-6 { dtheta / ds } else { 0.0 });
+        }
+
+        Track {
+            nodes,
+            min_x,
+            min_z,
+            nx,
+            nz,
+            buckets,
+            cum_s,
+            seg_len,
+            tangents,
+            curvature,
+            length,
+        }
     }
 
     /// The fine-sampled centreline. Mesh generation walks this.
@@ -294,6 +380,137 @@ impl Track {
             slope: Vec2::new(dhdx, dhdz),
             surface,
         }
+    }
+}
+
+/// Lap geometry: arc-length localisation and centreline sampling.
+///
+/// The game itself does not consume these yet - they exist for the headless
+/// training environment - so the block carries an allow until that lands.
+#[allow(dead_code)]
+impl Track {
+    /// Total centreline length of the closed lap (m).
+    pub fn length(&self) -> f32 {
+        self.length
+    }
+
+    /// Squared distance from `(x, z)` to segment `i`, with the projection
+    /// parameter along it.
+    #[inline]
+    fn project_onto(&self, i: usize, x: f32, z: f32) -> (f32, f32) {
+        let count = self.nodes.len();
+        let a = self.nodes[i].pos;
+        let b = self.nodes[(i + 1) % count].pos;
+        let vx = b.x - a.x;
+        let vz = b.z - a.z;
+        let len_sq = vx * vx + vz * vz;
+        if len_sq < 1e-6 {
+            return (f32::MAX, 0.0);
+        }
+        let t = (((x - a.x) * vx + (z - a.z) * vz) / len_sq).clamp(0.0, 1.0);
+        let px = a.x + vx * t;
+        let pz = a.z + vz * t;
+        ((x - px) * (x - px) + (z - pz) * (z - pz), t)
+    }
+
+    /// Builds a `TrackPoint` `t` of the way along segment `i`.
+    fn interpolate(&self, i: usize, t: f32, s: f32, lateral: f32) -> TrackPoint {
+        let count = self.nodes.len();
+        let a = &self.nodes[i];
+        let b = &self.nodes[(i + 1) % count];
+        let k_a = self.curvature[i];
+        let k_b = self.curvature[(i + 1) % count];
+        TrackPoint {
+            s,
+            pos: a.pos + (b.pos - a.pos) * t,
+            tangent: self.tangents[i],
+            curvature: k_a + (k_b - k_a) * t,
+            width: a.width + (b.width - a.width) * t,
+            surface: if t < 0.5 { a.surface } else { b.surface },
+            lateral,
+        }
+    }
+
+    /// The centreline point at arc length `s`, wrapping around the lap.
+    /// Sampling this at a spread of distances ahead of the car is how the
+    /// road's upcoming shape enters an observation vector.
+    pub fn at_s(&self, s: f32) -> TrackPoint {
+        let s = s.rem_euclid(self.length);
+
+        // Binary search for the segment containing s.
+        let (mut lo, mut hi) = (0usize, self.cum_s.len() - 1);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if self.cum_s[mid] <= s {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        let t = if self.seg_len[lo] > 1e-6 {
+            ((s - self.cum_s[lo]) / self.seg_len[lo]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.interpolate(lo, t, s, 0.0)
+    }
+
+    /// Where a world point sits on the lap: arc length, signed lateral offset
+    /// from the centreline, and the road's tangent, curvature, width and
+    /// surface there.
+    pub fn locate(&self, x: f32, z: f32) -> TrackPoint {
+        let mut min_dist_sq = f32::MAX;
+        let mut best_i = 0usize;
+        let mut best_t = 0.0_f32;
+
+        // The bucket grid only covers ground near the road. A car that has left
+        // the circuit entirely still needs a defined position on the lap, so
+        // fall back to scanning every segment rather than guessing.
+        match self.bucket(x, z).filter(|b| !b.is_empty()) {
+            Some(bucket) => {
+                for &seg in bucket {
+                    let (d, t) = self.project_onto(seg as usize, x, z);
+                    if d < min_dist_sq {
+                        min_dist_sq = d;
+                        best_i = seg as usize;
+                        best_t = t;
+                    }
+                }
+            }
+            None => {
+                for i in 0..self.nodes.len() {
+                    let (d, t) = self.project_onto(i, x, z);
+                    if d < min_dist_sq {
+                        min_dist_sq = d;
+                        best_i = i;
+                        best_t = t;
+                    }
+                }
+            }
+        }
+
+        let s = self.cum_s[best_i] + best_t * self.seg_len[best_i];
+        let mut p = self.interpolate(best_i, best_t, s, 0.0);
+        let left = Vec2::new(p.tangent.y, -p.tangent.x);
+        p.lateral = Vec2::new(x - p.pos.x, z - p.pos.z).dot(left);
+        p
+    }
+
+    /// Signed arc-length difference from `from` to `to`, taking the shorter way
+    /// round the closed loop.
+    ///
+    /// This is the progress term a lap-racing reward wants: crossing the start
+    /// line reads as a small positive step instead of a full-lap negative jump.
+    pub fn delta_s(&self, from: f32, to: f32) -> f32 {
+        let half = self.length * 0.5;
+        let mut d = (to - from) % self.length;
+        if d > half {
+            d -= self.length;
+        } else if d < -half {
+            d += self.length;
+        }
+        d
     }
 }
 
@@ -707,5 +924,195 @@ pub fn setup_track(
             transform: Transform::from_xyz(pos.x, ground_y + 4.5, pos.z),
             ..default()
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arc_length_matches_the_summed_segments() {
+        let track = Track::default();
+        let summed: f32 = track.seg_len.iter().sum();
+        assert!(
+            (summed - track.length()).abs() < 0.01,
+            "summed {summed} vs length {}",
+            track.length()
+        );
+        // Sanity on the hand-authored circuit's scale.
+        assert!(
+            track.length() > 500.0 && track.length() < 3000.0,
+            "implausible lap length {}",
+            track.length()
+        );
+    }
+
+    #[test]
+    fn cumulative_arc_length_is_monotonic() {
+        let track = Track::default();
+        for w in track.cum_s.windows(2) {
+            assert!(w[1] > w[0], "cum_s went backwards: {} -> {}", w[0], w[1]);
+        }
+        assert_eq!(track.cum_s[0], 0.0);
+        assert!(*track.cum_s.last().unwrap() < track.length());
+    }
+
+    #[test]
+    fn locate_round_trips_points_taken_from_the_centreline() {
+        let track = Track::default();
+        let n = 400;
+        for k in 0..n {
+            let s = track.length() * k as f32 / n as f32;
+            let p = track.at_s(s);
+            let back = track.locate(p.pos.x, p.pos.z);
+
+            assert!(
+                back.lateral.abs() < 0.05,
+                "centreline point reported lateral {} at s={s}",
+                back.lateral
+            );
+            assert!(
+                track.delta_s(s, back.s).abs() < 1.0,
+                "s round-trip drifted: {s} -> {}",
+                back.s
+            );
+        }
+    }
+
+    #[test]
+    fn lateral_offset_is_positive_to_the_left_of_travel() {
+        let track = Track::default();
+        for k in 0..40 {
+            let s = track.length() * k as f32 / 40.0;
+            let p = track.at_s(s);
+            let left = Vec2::new(p.tangent.y, -p.tangent.x);
+
+            for offset in [-4.0_f32, -1.5, 1.5, 4.0] {
+                let probe = track.locate(p.pos.x + left.x * offset, p.pos.z + left.y * offset);
+                assert!(
+                    (probe.lateral - offset).abs() < 0.25,
+                    "offset {offset} at s={s} read back as {}",
+                    probe.lateral
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_lap_turns_through_exactly_one_revolution() {
+        // Layout-independent invariant: the integral of signed curvature around
+        // any simple closed loop is +/- 2*pi. This pins down both the curvature
+        // magnitude and its sign convention without hard-coding the circuit.
+        let track = Track::default();
+        let count = track.nodes.len();
+        let total: f32 = (0..count)
+            .map(|i| {
+                let prev = (i + count - 1) % count;
+                track.curvature[i] * 0.5 * (track.seg_len[prev] + track.seg_len[i])
+            })
+            .sum();
+
+        let turns = total / std::f32::consts::TAU;
+        assert!(
+            (turns.abs() - 1.0).abs() < 0.02,
+            "closed lap turned through {turns} revolutions (expected +/-1)"
+        );
+    }
+
+    #[test]
+    fn delta_s_takes_the_short_way_round_the_start_line() {
+        let track = Track::default();
+        let len = track.length();
+
+        // Forward across the wrap: 5 m before the line to 3 m after.
+        let d = track.delta_s(len - 5.0, 3.0);
+        assert!((d - 8.0).abs() < 0.01, "wrap-forward gave {d}");
+
+        // Backward across the line.
+        let d = track.delta_s(3.0, len - 5.0);
+        assert!((d + 8.0).abs() < 0.01, "wrap-backward gave {d}");
+
+        // Ordinary forward progress mid-lap.
+        let d = track.delta_s(100.0, 137.5);
+        assert!((d - 37.5).abs() < 0.01, "mid-lap gave {d}");
+    }
+
+    /// Geometry summary of the default circuit. Not a correctness test:
+    ///
+    /// ```text
+    /// cargo test --release track_geometry_report -- --ignored --nocapture
+    /// ```
+    ///
+    /// These are the numbers that size an episode: lap length against a target
+    /// speed gives the step budget, and the tightest radius bounds the speed
+    /// profile a planner can ask for.
+    #[test]
+    #[ignore]
+    fn track_geometry_report() {
+        let track = Track::default();
+        let count = track.nodes.len();
+
+        println!("
+lap length   : {:.1} m over {count} nodes", track.length());
+
+        let (mut tightest, mut at_s) = (0.0_f32, 0.0_f32);
+        for i in 0..count {
+            if track.curvature[i].abs() > tightest {
+                tightest = track.curvature[i].abs();
+                at_s = track.cum_s[i];
+            }
+        }
+        println!(
+            "tightest turn: radius {:.1} m at s = {at_s:.0} m",
+            1.0 / tightest.max(1e-6)
+        );
+
+        let mut widths = (f32::MAX, f32::MIN);
+        let mut by_surface = [0.0_f32; 3];
+        for i in 0..count {
+            let n = &track.nodes[i];
+            widths = (widths.0.min(n.width), widths.1.max(n.width));
+            let slot = match n.surface {
+                SurfaceType::Asphalt => 0,
+                SurfaceType::Gravel => 1,
+                SurfaceType::SnowIce => 2,
+            };
+            by_surface[slot] += track.seg_len[i];
+        }
+        println!("road width   : {:.1} - {:.1} m", widths.0, widths.1);
+        for (slot, label) in ["asphalt", "gravel", "snow/ice"].iter().enumerate() {
+            println!(
+                "  {label:9}: {:6.1} m ({:4.1}%)",
+                by_surface[slot],
+                100.0 * by_surface[slot] / track.length()
+            );
+        }
+
+        // Lap-time floor if the car could hold each surface's friction limit
+        // through the local curvature - a sanity bound, not a target.
+        let mut t_ideal = 0.0_f32;
+        for i in 0..count {
+            let k = track.curvature[i].abs().max(1e-4);
+            let mu = track.nodes[i].surface.friction_coefficient();
+            let v = (mu * 9.81 / k).sqrt().min(56.0);
+            t_ideal += track.seg_len[i] / v;
+        }
+        println!("friction-limited lap bound: {t_ideal:.1} s");
+    }
+
+    #[test]
+    fn locate_still_works_far_off_the_circuit() {
+        // The bucket grid does not cover distant ground; a car that has left the
+        // track entirely must still get a defined lap position.
+        let track = Track::default();
+        let p = track.locate(5_000.0, -5_000.0);
+        assert!(p.s.is_finite() && p.s >= 0.0 && p.s < track.length());
+        assert!(p.lateral.is_finite() && p.lateral.abs() > 1_000.0);
+        assert!(p.width > 0.0);
     }
 }
