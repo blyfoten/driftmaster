@@ -1376,4 +1376,76 @@ mod tests {
             car.velocity.length()
         );
     }
+
+    /// Throughput probe, not a correctness test. Run it explicitly:
+    ///
+    /// ```text
+    /// cargo test --release throughput_probe -- --ignored --nocapture
+    /// ```
+    ///
+    /// Reports how many solver sub-steps one core sustains and how that scales
+    /// across threads. Divide by 300 for x-realtime; divide by 6 for
+    /// environment steps at a 50 Hz control rate, which is the number that
+    /// actually sizes a training run.
+    ///
+    /// Each thread builds its own `Track`, which is how a headless trainer would
+    /// run it, so this measures the real parallel case rather than several
+    /// threads contending on one shared index.
+    #[test]
+    #[ignore]
+    fn throughput_probe() {
+        use std::time::Instant;
+
+        fn drive(car: &mut Vehicle, tr: &mut Transform, track: &Track, steps: usize) {
+            for i in 0..steps {
+                // Keep the solver in a realistic regime: on throttle, steering,
+                // occasionally braking. A parked car takes different branches.
+                let p = (i % 1800) as f32 / 1800.0;
+                car.throttle = if p < 0.75 { 1.0 } else { 0.0 };
+                car.brake = if (0.75..0.9).contains(&p) { 0.8 } else { 0.0 };
+                car.steering_angle = (p * std::f32::consts::TAU).sin() * 0.35;
+                step(car, tr, track, PHYSICS_DT);
+            }
+        }
+
+        // Warm the caches before timing.
+        {
+            let (track, mut car, mut tr) = spawn();
+            drive(&mut car, &mut tr, &track, 20_000);
+        }
+
+        const N: usize = 600_000;
+
+        let (track, mut car, mut tr) = spawn();
+        let t0 = Instant::now();
+        drive(&mut car, &mut tr, &track, N);
+        let single = N as f64 / t0.elapsed().as_secs_f64();
+        println!(
+            "\n1 thread : {single:>12.0} substeps/s  ({:.0}x realtime, {:.0} env steps/s)",
+            single / 300.0,
+            single / 6.0
+        );
+
+        for threads in [2usize, 4, 8] {
+            let t0 = Instant::now();
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    std::thread::spawn(|| {
+                        let (track, mut car, mut tr) = spawn();
+                        drive(&mut car, &mut tr, &track, N);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let total = (N * threads) as f64 / t0.elapsed().as_secs_f64();
+            println!(
+                "{threads} threads: {total:>12.0} substeps/s  ({:.2}x scaling, \
+                 {:.0} env steps/s)",
+                total / single,
+                total / 6.0
+            );
+        }
+    }
 }
