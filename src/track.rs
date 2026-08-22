@@ -1,7 +1,6 @@
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy::render::render_asset::RenderAssetUsages;
-use std::sync::OnceLock;
 use crate::physics::{SurfaceType, TrackSegment};
 
 // ---------------------------------------------------------------------------
@@ -54,22 +53,27 @@ fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
     p0 * f0 + p1 * f1 + p2 * f2 + p3 * f3
 }
 
-/// Generates finely sampled closed track centerline nodes (272 smooth nodes).
-pub fn generate_track_spline() -> Vec<TrackNode> {
-    let n = TRACK_WAYPOINTS.len();
+/// One control node of a circuit: position, surface and road width.
+pub type Waypoint = (f32, f32, f32, SurfaceType, f32);
+
+/// Generates finely sampled closed track centerline nodes (16 per control
+/// segment). Takes the control loop as an argument so a procedurally generated
+/// layout is sampled by exactly the same code as the hand-authored circuit.
+pub fn generate_track_spline(waypoints: &[Waypoint]) -> Vec<TrackNode> {
+    let n = waypoints.len();
     let steps_per_seg = 16;
     let mut nodes = Vec::with_capacity(n * steps_per_seg);
 
     for i in 0..n {
-        let p0 = Vec3::new(TRACK_WAYPOINTS[(i + n - 1) % n].0, TRACK_WAYPOINTS[(i + n - 1) % n].1, TRACK_WAYPOINTS[(i + n - 1) % n].2);
-        let p1 = Vec3::new(TRACK_WAYPOINTS[i].0, TRACK_WAYPOINTS[i].1, TRACK_WAYPOINTS[i].2);
-        let p2 = Vec3::new(TRACK_WAYPOINTS[(i + 1) % n].0, TRACK_WAYPOINTS[(i + 1) % n].1, TRACK_WAYPOINTS[(i + 1) % n].2);
-        let p3 = Vec3::new(TRACK_WAYPOINTS[(i + 2) % n].0, TRACK_WAYPOINTS[(i + 2) % n].1, TRACK_WAYPOINTS[(i + 2) % n].2);
+        let p0 = Vec3::new(waypoints[(i + n - 1) % n].0, waypoints[(i + n - 1) % n].1, waypoints[(i + n - 1) % n].2);
+        let p1 = Vec3::new(waypoints[i].0, waypoints[i].1, waypoints[i].2);
+        let p2 = Vec3::new(waypoints[(i + 1) % n].0, waypoints[(i + 1) % n].1, waypoints[(i + 1) % n].2);
+        let p3 = Vec3::new(waypoints[(i + 2) % n].0, waypoints[(i + 2) % n].1, waypoints[(i + 2) % n].2);
 
-        let surf1 = TRACK_WAYPOINTS[i].3;
-        let surf2 = TRACK_WAYPOINTS[(i + 1) % n].3;
-        let w1 = TRACK_WAYPOINTS[i].4;
-        let w2 = TRACK_WAYPOINTS[(i + 1) % n].4;
+        let surf1 = waypoints[i].3;
+        let surf2 = waypoints[(i + 1) % n].3;
+        let w1 = waypoints[i].4;
+        let w2 = waypoints[(i + 1) % n].4;
 
         for step in 0..steps_per_seg {
             let t = step as f32 / steps_per_seg as f32;
@@ -105,7 +109,25 @@ const QUERY_MARGIN: f32 = 22.0;
 /// Width of the cosine blend from road edge into background terrain.
 const SHOULDER: f32 = 8.0;
 
-struct TrackIndex {
+/// Everything the tyre model needs about the ground under one contact patch.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundSample {
+    pub height: f32,
+    /// Unit surface normal.
+    pub normal: Vec3,
+    /// Height gradient as (dh/dx, dh/dz).
+    pub slope: Vec2,
+    pub surface: SurfaceType,
+}
+
+/// An owned, self-contained circuit: the sampled centreline plus the uniform
+/// grid index over it.
+///
+/// The solver reaches the world only through one of these, so nothing about the
+/// track is process-global. A headless trainer can hold one `Track` per
+/// environment and step thousands of differently-shaped circuits in parallel.
+#[derive(Resource)]
+pub struct Track {
     nodes: Vec<TrackNode>,
     min_x: f32,
     min_z: f32,
@@ -114,25 +136,19 @@ struct TrackIndex {
     buckets: Vec<Vec<u32>>,
 }
 
-impl TrackIndex {
-    fn bucket(&self, x: f32, z: f32) -> Option<&[u32]> {
-        let cx = ((x - self.min_x) / CELL).floor();
-        let cz = ((z - self.min_z) / CELL).floor();
-        if cx < 0.0 || cz < 0.0 {
-            return None;
-        }
-        let (cx, cz) = (cx as usize, cz as usize);
-        if cx >= self.nx || cz >= self.nz {
-            return None;
-        }
-        Some(&self.buckets[cz * self.nx + cx])
+impl Default for Track {
+    /// The hand-authored rallycross circuit.
+    fn default() -> Self {
+        Self::from_waypoints(&TRACK_WAYPOINTS)
     }
 }
 
-fn track_index() -> &'static TrackIndex {
-    static INDEX: OnceLock<TrackIndex> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let nodes = generate_track_spline();
+impl Track {
+    /// Samples a closed control loop into a spline and buckets it for querying.
+    /// Any waypoint loop works, which is what makes randomised layouts possible
+    /// without the solver knowing anything about it.
+    pub fn from_waypoints(waypoints: &[Waypoint]) -> Self {
+        let nodes = generate_track_spline(waypoints);
         let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
         let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
         for n in &nodes {
@@ -172,106 +188,112 @@ fn track_index() -> &'static TrackIndex {
             }
         }
 
-        TrackIndex { nodes, min_x, min_z, nx, nz, buckets }
-    })
-}
+        Track { nodes, min_x, min_z, nx, nz, buckets }
+    }
 
-/// Combined elevation + surface lookup. Both used to walk the whole spline
-/// independently; doing it once halves the work in the physics hot path.
-pub fn query_track(x: f32, z: f32) -> (f32, SurfaceType) {
-    let index = track_index();
-    let count = index.nodes.len();
+    /// The fine-sampled centreline. Mesh generation walks this.
+    pub fn nodes(&self) -> &[TrackNode] {
+        &self.nodes
+    }
 
-    let mut min_dist_sq = f32::MAX;
-    let mut best_y = 0.0_f32;
-    let mut track_w = 18.0_f32;
-    let mut surface = SurfaceType::Asphalt;
+    fn bucket(&self, x: f32, z: f32) -> Option<&[u32]> {
+        let cx = ((x - self.min_x) / CELL).floor();
+        let cz = ((z - self.min_z) / CELL).floor();
+        if cx < 0.0 || cz < 0.0 {
+            return None;
+        }
+        let (cx, cz) = (cx as usize, cz as usize);
+        if cx >= self.nx || cz >= self.nz {
+            return None;
+        }
+        Some(&self.buckets[cz * self.nx + cx])
+    }
 
-    if let Some(bucket) = index.bucket(x, z) {
-        for &seg in bucket {
-            let a = &index.nodes[seg as usize];
-            let b = &index.nodes[(seg as usize + 1) % count];
-            let vx = b.pos.x - a.pos.x;
-            let vz = b.pos.z - a.pos.z;
-            let len_sq = vx * vx + vz * vz;
-            if len_sq < 1e-6 {
-                continue;
-            }
+    /// Combined elevation + surface lookup. Both used to walk the whole spline
+    /// independently; doing it once halves the work in the physics hot path.
+    pub fn query(&self, x: f32, z: f32) -> (f32, SurfaceType) {
+        let count = self.nodes.len();
 
-            // Project (x, z) onto continuous line segment A-B
-            let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
-            let proj_x = a.pos.x + vx * t;
-            let proj_z = a.pos.z + vz * t;
-            let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
+        let mut min_dist_sq = f32::MAX;
+        let mut best_y = 0.0_f32;
+        let mut track_w = 18.0_f32;
+        let mut surface = SurfaceType::Asphalt;
 
-            if dist_sq < min_dist_sq {
-                min_dist_sq = dist_sq;
-                best_y = a.pos.y + (b.pos.y - a.pos.y) * t;
-                track_w = a.width + (b.width - a.width) * t;
-                surface = if t < 0.5 { a.surface } else { b.surface };
+        if let Some(bucket) = self.bucket(x, z) {
+            for &seg in bucket {
+                let a = &self.nodes[seg as usize];
+                let b = &self.nodes[(seg as usize + 1) % count];
+                let vx = b.pos.x - a.pos.x;
+                let vz = b.pos.z - a.pos.z;
+                let len_sq = vx * vx + vz * vz;
+                if len_sq < 1e-6 {
+                    continue;
+                }
+
+                // Project (x, z) onto continuous line segment A-B
+                let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
+                let proj_x = a.pos.x + vx * t;
+                let proj_z = a.pos.z + vz * t;
+                let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
+
+                if dist_sq < min_dist_sq {
+                    min_dist_sq = dist_sq;
+                    best_y = a.pos.y + (b.pos.y - a.pos.y) * t;
+                    track_w = a.width + (b.width - a.width) * t;
+                    surface = if t < 0.5 { a.surface } else { b.surface };
+                }
             }
         }
+
+        if min_dist_sq == f32::MAX {
+            // Nothing within the margin - pure background terrain.
+            return (get_base_terrain(x, z), SurfaceType::Gravel);
+        }
+
+        let dist = min_dist_sq.sqrt();
+        let half_w = track_w * 0.5;
+
+        let height = if dist <= half_w {
+            // Exact road surface elevation across full road width
+            best_y
+        } else if dist <= half_w + SHOULDER {
+            // Smooth continuous cosine blend into terrain
+            let factor = (dist - half_w) / SHOULDER;
+            let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
+            let t_y = get_base_terrain(x, z);
+            best_y * (1.0 - blend) + t_y * blend
+        } else {
+            get_base_terrain(x, z)
+        };
+
+        let surface = if dist > 14.0 { SurfaceType::Gravel } else { surface };
+        (height, surface)
     }
 
-    if min_dist_sq == f32::MAX {
-        // Nothing within the margin - pure background terrain.
-        return (get_base_terrain(x, z), SurfaceType::Gravel);
+    /// Continuous 3D elevation matching the rendered road surface across full width.
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        self.query(x, z).0
     }
 
-    let dist = min_dist_sq.sqrt();
-    let half_w = track_w * 0.5;
+    /// The road surface at any given (x, z) coordinate.
+    pub fn surface(&self, x: f32, z: f32) -> SurfaceType {
+        self.query(x, z).1
+    }
 
-    let height = if dist <= half_w {
-        // Exact road surface elevation across full road width
-        best_y
-    } else if dist <= half_w + SHOULDER {
-        // Smooth continuous cosine blend into terrain
-        let factor = (dist - half_w) / SHOULDER;
-        let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
-        let t_y = get_base_terrain(x, z);
-        best_y * (1.0 - blend) + t_y * blend
-    } else {
-        get_base_terrain(x, z)
-    };
-
-    let surface = if dist > 14.0 { SurfaceType::Gravel } else { surface };
-    (height, surface)
-}
-
-/// Queries continuous 3D elevation matching the rendered road surface perfectly across full width.
-pub fn get_track_height(x: f32, z: f32) -> f32 {
-    query_track(x, z).0
-}
-
-/// Identifies the road surface at any given (x, z) coordinate.
-pub fn get_surface_at(x: f32, z: f32) -> SurfaceType {
-    query_track(x, z).1
-}
-
-/// Everything the tyre model needs about the ground under one contact patch.
-#[derive(Clone, Copy, Debug)]
-pub struct GroundSample {
-    pub height: f32,
-    /// Unit surface normal.
-    pub normal: Vec3,
-    /// Height gradient as (dh/dx, dh/dz).
-    pub slope: Vec2,
-    pub surface: SurfaceType,
-}
-
-/// Samples elevation, slope and surface at a point. The normal comes from
-/// central differences, which is what lets the car lean into banking, lose
-/// grip over a crest and settle correctly on a slope.
-pub fn sample_ground(x: f32, z: f32) -> GroundSample {
-    const D: f32 = 0.6;
-    let (height, surface) = query_track(x, z);
-    let dhdx = (query_track(x + D, z).0 - query_track(x - D, z).0) / (2.0 * D);
-    let dhdz = (query_track(x, z + D).0 - query_track(x, z - D).0) / (2.0 * D);
-    GroundSample {
-        height,
-        normal: Vec3::new(-dhdx, 1.0, -dhdz).normalize(),
-        slope: Vec2::new(dhdx, dhdz),
-        surface,
+    /// Samples elevation, slope and surface at a point. The normal comes from
+    /// central differences, which is what lets the car lean into banking, lose
+    /// grip over a crest and settle correctly on a slope.
+    pub fn sample_ground(&self, x: f32, z: f32) -> GroundSample {
+        const D: f32 = 0.6;
+        let (height, surface) = self.query(x, z);
+        let dhdx = (self.query(x + D, z).0 - self.query(x - D, z).0) / (2.0 * D);
+        let dhdz = (self.query(x, z + D).0 - self.query(x, z - D).0) / (2.0 * D);
+        GroundSample {
+            height,
+            normal: Vec3::new(-dhdx, 1.0, -dhdz).normalize(),
+            slope: Vec2::new(dhdx, dhdz),
+            surface,
+        }
     }
 }
 
@@ -283,6 +305,7 @@ pub fn setup_track(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    track: Res<Track>,
 ) {
     // 1. Dynamic Sun & Sky Light
     commands.spawn(DirectionalLightBundle {
@@ -303,7 +326,7 @@ pub fn setup_track(
         brightness: 450.0,
     });
 
-    let nodes = generate_track_spline();
+    let nodes = track.nodes();
     let total_nodes = nodes.len();
 
     // Compute continuous left/right vertex ribbons with correct outward perpendicular vectors
@@ -563,10 +586,10 @@ pub fn setup_track(
 
             // If under track, stay well underneath (45cm clearance) so terrain never clips through
             let y = if d < 14.0 {
-                let track_elev = get_track_height(x, z);
+                let track_elev = track.height(x, z);
                 track_elev - 0.45
             } else if d < 22.0 {
-                let track_elev = get_track_height(x, z);
+                let track_elev = track.height(x, z);
                 let factor = (d - 14.0) / 8.0;
                 (track_elev - 0.45) * (1.0 - factor) + base_y * factor
             } else {
@@ -671,7 +694,7 @@ pub fn setup_track(
     ];
 
     for pos in tree_positions {
-        let ground_y = get_track_height(pos.x, pos.z);
+        let ground_y = track.height(pos.x, pos.z);
         commands.spawn(PbrBundle {
             mesh: tree_trunk_mesh.clone(),
             material: tree_trunk_mat.clone(),

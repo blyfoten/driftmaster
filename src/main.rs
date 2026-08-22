@@ -5,7 +5,7 @@ mod ui;
 use bevy::prelude::*;
 use bevy::render::camera::PerspectiveProjection;
 use physics::*;
-use track::setup_track;
+use track::{setup_track, Track};
 use ui::{setup_ui, update_ui_system};
 
 #[derive(Component)]
@@ -30,6 +30,9 @@ fn main() {
             }),
             ..default()
         }))
+        // The circuit is a plain resource, built before any system runs. Swapping
+        // in a generated layout is now a one-line change here.
+        .insert_resource(Track::default())
         .init_resource::<ImuSensorData>()
         .init_resource::<CameraMode>()
         .add_systems(Startup, (setup_track, setup_vehicle, setup_ui))
@@ -56,6 +59,7 @@ fn setup_vehicle(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    track: Res<Track>,
 ) {
     // Rally Chassis (Body)
     let chassis_mesh = meshes.add(Cuboid::new(1.9, 0.55, 4.2));
@@ -93,7 +97,7 @@ fn setup_vehicle(
     ];
 
     // Spawn Vehicle Root on Start Grid, just clear of the settled ride height
-    let start_pos = Vec3::new(0.0, track::get_track_height(0.0, -90.0) + 0.55, -90.0);
+    let start_pos = Vec3::new(0.0, track.height(0.0, -90.0) + 0.55, -90.0);
 
     commands
         .spawn((
@@ -180,6 +184,7 @@ fn vehicle_input_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut query: Query<(&mut Transform, &mut Vehicle)>,
     mut cam_mode: ResMut<CameraMode>,
+    track: Res<Track>,
     time: Res<Time>,
 ) {
     let dt = time.delta_seconds();
@@ -196,7 +201,7 @@ fn vehicle_input_system(
         // Reset Car
         if keyboard.just_pressed(KeyCode::KeyR) {
             transform.translation =
-                Vec3::new(0.0, track::get_track_height(0.0, -90.0) + 0.55, -90.0);
+                Vec3::new(0.0, track.height(0.0, -90.0) + 0.55, -90.0);
             transform.rotation = Quat::IDENTITY;
             car.reset();
             continue;

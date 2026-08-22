@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
-use crate::track::sample_ground;
+use crate::track::Track;
 
 // ---------------------------------------------------------------------------
 // Global constants
@@ -688,9 +688,11 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     (drive, brakes)
 }
 
-/// One fixed-step integration of the full vehicle. Pure data in / data out, so
-/// it can be exercised head-lessly by the tests below.
-pub fn step(car: &mut Vehicle, transform: &mut Transform, dt: f32) {
+/// One fixed-step integration of the full vehicle. Pure data in / data out —
+/// the world arrives as a `&Track` argument rather than a global, so this can be
+/// exercised head-lessly by the tests below and stepped across many independent
+/// circuits in parallel by a trainer.
+pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32) {
     if dt <= 0.0 {
         return;
     }
@@ -713,7 +715,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, dt: f32) {
     for i in 0..4 {
         let w = car.wheels[i];
         let mount = transform.transform_point(w.local_mount);
-        let g = sample_ground(mount.x, mount.z);
+        let g = track.sample_ground(mount.x, mount.z);
         let cos_n = up.dot(g.normal).clamp(0.25, 1.0);
         // Distance along the strut from the mount to the contact patch.
         let gap = ((mount.y - g.height) * g.normal.y - w.radius) / cos_n;
@@ -861,7 +863,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, dt: f32) {
     //    teleported back above the terrain.
     for (sx, sz) in [(0.92_f32, 2.05_f32), (-0.92, 2.05), (0.92, -2.05), (-0.92, -2.05)] {
         let corner = transform.transform_point(Vec3::new(sx, -0.28, sz));
-        let h = crate::track::get_track_height(corner.x, corner.z);
+        let h = track.height(corner.x, corner.z);
         if corner.y < h {
             let arm = corner - pos;
             let v_pt = vel + omega.cross(arm);
@@ -906,7 +908,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, dt: f32) {
         || !car.angular_velocity.is_finite()
         || !transform.rotation.is_finite()
     {
-        let ground = crate::track::get_track_height(0.0, -90.0);
+        let ground = track.height(0.0, -90.0);
         *transform = Transform::from_xyz(0.0, ground + 0.55, -90.0);
         car.reset();
     }
@@ -916,7 +918,11 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, dt: f32) {
 // Bevy systems
 // ---------------------------------------------------------------------------
 
-pub fn vehicle_physics_system(time: Res<Time>, mut car_query: Query<(&mut Transform, &mut Vehicle)>) {
+pub fn vehicle_physics_system(
+    time: Res<Time>,
+    track: Res<Track>,
+    mut car_query: Query<(&mut Transform, &mut Vehicle)>,
+) {
     let frame_dt = time.delta_seconds();
     if frame_dt <= 0.0 {
         return;
@@ -926,7 +932,7 @@ pub fn vehicle_physics_system(time: Res<Time>, mut car_query: Query<(&mut Transf
         car.accumulator = (car.accumulator + frame_dt).min(PHYSICS_DT * MAX_SUBSTEPS as f32);
         while car.accumulator >= PHYSICS_DT {
             car.accumulator -= PHYSICS_DT;
-            step(&mut car, &mut transform, PHYSICS_DT);
+            step(&mut car, &mut transform, &track, PHYSICS_DT);
         }
     }
 }
@@ -961,6 +967,7 @@ pub fn wheel_visual_system(
 
 pub fn imu_sensor_system(
     car_query: Query<(&Transform, &Vehicle)>,
+    track: Res<Track>,
     mut sensor_data: ResMut<ImuSensorData>,
 ) {
     for (transform, car) in car_query.iter() {
@@ -977,7 +984,7 @@ pub fn imu_sensor_system(
         sensor_data.longitudinal_g = sensor_data.accel_body.z / GRAVITY;
 
         sensor_data.current_surface =
-            crate::track::get_surface_at(transform.translation.x, transform.translation.z);
+            track.surface(transform.translation.x, transform.translation.z);
 
         for i in 0..4 {
             sensor_data.suspension_compression[i] = car.wheels[i].compression;
@@ -1012,18 +1019,20 @@ mod tests {
 
     const START_Z: f32 = -90.0;
 
-    fn spawn() -> (Vehicle, Transform) {
-        let ground = crate::track::get_track_height(0.0, START_Z);
+    fn spawn() -> (Track, Vehicle, Transform) {
+        let track = Track::default();
+        let ground = track.height(0.0, START_Z);
         (
+            track,
             Vehicle::rally_default(),
             Transform::from_xyz(0.0, ground + 0.55, START_Z),
         )
     }
 
-    fn run(car: &mut Vehicle, tr: &mut Transform, seconds: f32) {
+    fn run(car: &mut Vehicle, tr: &mut Transform, track: &Track, seconds: f32) {
         let steps = (seconds / PHYSICS_DT).round() as usize;
         for _ in 0..steps {
-            step(car, tr, PHYSICS_DT);
+            step(car, tr, track, PHYSICS_DT);
         }
     }
 
@@ -1040,8 +1049,8 @@ mod tests {
 
     #[test]
     fn settles_at_rest_without_creeping() {
-        let (mut car, mut tr) = spawn();
-        run(&mut car, &mut tr, 4.0);
+        let (track, mut car, mut tr) = spawn();
+        run(&mut car, &mut tr, &track, 4.0);
 
         assert!(tr.translation.is_finite());
         assert!(
@@ -1055,7 +1064,7 @@ mod tests {
             car.angular_velocity.length()
         );
 
-        let ground = crate::track::get_track_height(tr.translation.x, tr.translation.z);
+        let ground = track.height(tr.translation.x, tr.translation.z);
         let ride = tr.translation.y - ground;
         assert!(ride > 0.35 && ride < 0.65, "ride height {ride}");
 
@@ -1070,13 +1079,13 @@ mod tests {
 
     #[test]
     fn reaches_100_kmh_in_a_plausible_time() {
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         car.throttle = 1.0;
 
         let mut elapsed = 0.0_f32;
         let mut time_to_100 = None;
         while elapsed < 15.0 {
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
             elapsed += PHYSICS_DT;
             if car.velocity.length() * 3.6 >= 100.0 {
                 time_to_100 = Some(elapsed);
@@ -1091,14 +1100,14 @@ mod tests {
 
     #[test]
     fn brakes_to_a_stop_at_about_one_g() {
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         let forward = tr.rotation * Vec3::Z;
         car.velocity = forward * 25.0;
         car.powertrain.gear = 3;
         for w in car.wheels.iter_mut() {
             w.spin = 25.0 / w.radius;
         }
-        run(&mut car, &mut tr, 0.2); // let the suspension settle
+        run(&mut car, &mut tr, &track, 0.2); // let the suspension settle
 
         let start = tr.translation;
         car.brake = 1.0;
@@ -1106,7 +1115,7 @@ mod tests {
 
         let mut elapsed = 0.0_f32;
         while elapsed < 12.0 && car.velocity.length() > 0.4 {
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
             elapsed += PHYSICS_DT;
         }
 
@@ -1116,13 +1125,13 @@ mod tests {
 
         // And it must stay stopped rather than buzzing back and forth. Hold the
         // brake a moment longer the way a driver would, then come off it.
-        run(&mut car, &mut tr, 0.3);
+        run(&mut car, &mut tr, &track, 0.3);
         car.brake = 0.0;
 
         let a = tr.translation;
-        run(&mut car, &mut tr, 1.0);
+        run(&mut car, &mut tr, &track, 1.0);
         let b = tr.translation;
-        run(&mut car, &mut tr, 2.0);
+        run(&mut car, &mut tr, &track, 2.0);
         let c = tr.translation;
 
         assert!(
@@ -1139,13 +1148,13 @@ mod tests {
 
     #[test]
     fn reverse_needs_a_deliberate_hold() {
-        let (mut car, mut tr) = spawn();
-        run(&mut car, &mut tr, 1.0);
+        let (track, mut car, mut tr) = spawn();
+        run(&mut car, &mut tr, &track, 1.0);
 
         // A brief dab of brake at a standstill must not select reverse.
         car.brake = 1.0;
         let start = tr.translation;
-        run(&mut car, &mut tr, 0.3);
+        run(&mut car, &mut tr, &track, 0.3);
         assert_eq!(car.powertrain.gear, 1, "reverse engaged far too eagerly");
         assert!(
             (tr.translation - start).length() < 0.1,
@@ -1153,7 +1162,7 @@ mod tests {
         );
 
         // Keep asking and it does engage, and reverses under control.
-        run(&mut car, &mut tr, 2.5);
+        run(&mut car, &mut tr, &track, 2.5);
         assert_eq!(car.powertrain.gear, -1, "reverse never engaged");
         let v_fwd = car.velocity.dot(tr.rotation * Vec3::Z);
         assert!(v_fwd < -1.0, "not reversing (v_fwd = {v_fwd})");
@@ -1162,20 +1171,20 @@ mod tests {
         // Throttle brings it back to a forward gear.
         car.brake = 0.0;
         car.throttle = 1.0;
-        run(&mut car, &mut tr, 3.0);
+        run(&mut car, &mut tr, &track, 3.0);
         assert_eq!(car.powertrain.gear.signum(), 1, "never returned to forward");
     }
 
     #[test]
     fn cornering_stays_inside_the_friction_limit() {
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         car.throttle = 0.35;
-        run(&mut car, &mut tr, 4.0);
+        run(&mut car, &mut tr, &track, 4.0);
 
         car.steering_angle = 0.16;
         let mut peak_lat = 0.0_f32;
         for _ in 0..(3.0 / PHYSICS_DT) as usize {
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
             let lat = (tr.rotation.inverse() * car.linear_accel).x.abs();
             peak_lat = peak_lat.max(lat);
         }
@@ -1190,13 +1199,13 @@ mod tests {
 
     #[test]
     fn handbrake_locks_the_rear_axle() {
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         car.throttle = 1.0;
-        run(&mut car, &mut tr, 4.0);
+        run(&mut car, &mut tr, &track, 4.0);
 
         car.throttle = 0.0;
         car.handbrake = true;
-        run(&mut car, &mut tr, 0.5);
+        run(&mut car, &mut tr, &track, 0.5);
 
         assert!(car.velocity.length() > 5.0, "test needs the car still moving");
         assert!(
@@ -1213,9 +1222,9 @@ mod tests {
 
     #[test]
     fn body_rolls_and_dives_under_load() {
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         car.throttle = 0.4;
-        run(&mut car, &mut tr, 3.0);
+        run(&mut car, &mut tr, &track, 3.0);
 
         let level_split = (car.wheels[0].load - car.wheels[1].load).abs();
 
@@ -1225,7 +1234,7 @@ mod tests {
         let mut peak_split = 0.0_f32;
         let mut peak_roll = 0.0_f32;
         for _ in 0..(1.5 / PHYSICS_DT) as usize {
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
             if car.wheels.iter().all(|w| w.grounded) {
                 peak_split = peak_split.max((car.wheels[0].load - car.wheels[1].load).abs());
                 peak_roll = peak_roll.max((tr.rotation * Vec3::X).y.asin().abs());
@@ -1246,14 +1255,14 @@ mod tests {
     #[ignore]
     fn characterisation_report() {
         // Acceleration sweep.
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         car.throttle = 1.0;
         let mut t = 0.0_f32;
         let (mut t60, mut t100, mut t160) = (None, None, None);
         let mut shifts = Vec::new();
         let mut last_gear = car.powertrain.gear;
         while t < 40.0 {
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
             t += PHYSICS_DT;
             let kmh = car.velocity.length() * 3.6;
             if t60.is_none() && kmh >= 60.0 {
@@ -1279,19 +1288,19 @@ mod tests {
         println!("  upshifts   : {:?}", shifts);
 
         // Braking from 100 km/h.
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         car.powertrain.gear = 4;
         car.velocity = (tr.rotation * Vec3::Z) * 27.78;
         for w in car.wheels.iter_mut() {
             w.spin = 27.78 / w.radius;
         }
-        run(&mut car, &mut tr, 0.3);
+        run(&mut car, &mut tr, &track, 0.3);
         let start = tr.translation;
         car.brake = 1.0;
         let mut t = 0.0_f32;
         let mut peak_decel = 0.0_f32;
         while t < 10.0 && car.velocity.length() > 0.3 {
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
             t += PHYSICS_DT;
             peak_decel = peak_decel.max((tr.rotation.inverse() * car.linear_accel).z.abs());
         }
@@ -1308,7 +1317,7 @@ mod tests {
             ("snow/ice", 65.0, -75.0, -2.46, 10.0),
         ];
         for (name, x, z, yaw, entry) in sites {
-            let ground = crate::track::get_track_height(x, z);
+            let ground = track.height(x, z);
             let mut car = Vehicle::rally_default();
             let mut tr = Transform::from_xyz(x, ground + 0.55, z)
                 .with_rotation(Quat::from_rotation_y(yaw));
@@ -1317,21 +1326,21 @@ mod tests {
             for w in car.wheels.iter_mut() {
                 w.spin = entry / w.radius;
             }
-            run(&mut car, &mut tr, 0.5);
+            run(&mut car, &mut tr, &track, 0.5);
             let entry_kmh = car.velocity.length() * 3.6;
             car.throttle = 0.20;
             car.steering_angle = 0.20;
             let mut peak = 0.0_f32;
             let mut peak_slip = 0.0_f32;
             for _ in 0..(2.0 / PHYSICS_DT) as usize {
-                step(&mut car, &mut tr, PHYSICS_DT);
+                step(&mut car, &mut tr, &track, PHYSICS_DT);
                 peak = peak.max((tr.rotation.inverse() * car.linear_accel).x.abs());
                 let bv = tr.rotation.inverse() * car.velocity;
                 if bv.length() > 1.0 {
                     peak_slip = peak_slip.max((-bv.x).atan2(bv.z).to_degrees().abs());
                 }
             }
-            let surface = crate::track::get_surface_at(tr.translation.x, tr.translation.z);
+            let surface = track.surface(tr.translation.x, tr.translation.z);
             println!("--- cornering on {name} (entry {entry_kmh:5.1} km/h) ---");
             println!("  peak lateral         : {:.2} G", peak / GRAVITY);
             println!("  peak body slip angle : {peak_slip:.1} deg");
@@ -1342,7 +1351,7 @@ mod tests {
 
     #[test]
     fn stays_finite_under_abusive_input() {
-        let (mut car, mut tr) = spawn();
+        let (track, mut car, mut tr) = spawn();
         let mut seed = 0x1234_5678_u32;
         let mut rnd = || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1356,7 +1365,7 @@ mod tests {
                 car.handbrake = rnd() > 0.85;
                 car.steering_angle = (rnd() - 0.5) * 1.1;
             }
-            step(&mut car, &mut tr, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
         }
 
         assert!(tr.translation.is_finite() && car.velocity.is_finite());
