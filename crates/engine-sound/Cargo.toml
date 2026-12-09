@@ -1,0 +1,27 @@
+[package]
+name = "engine-sound"
+version = "0.1.0"
+edition = "2021"
+description = "Procedural engine audio: firing-geometry combustion events, waveguide exhausts and a compliant drivetrain. A Rust port of Engine_Sim."
+license = "MIT"
+# Ported from https://github.com/YigitSalihEmecen/Engine_Sim (MIT).
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+cpal = { version = "0.15", optional = true }
+rodio = { version = "0.18", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+
+
+[features]
+default = []
+# Presets as JSON-compatible structs (same field names as the JS preset files).
+serde = ["dep:serde", "dep:serde_json"]
+# `rodio::Source` adapter, which is what bevy_audio 0.14 plays.
+rodio = ["dep:rodio"]
+# Realtime playback example (`cargo run --release --example play --features cpal`).
+cpal = ["dep:cpal"]
+
+[[example]]
+name = "play"
+required-features = ["cpal"]
