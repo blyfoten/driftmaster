@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 
+use crate::audio::EngineAudioState;
 use crate::sim::{CameraMode, Telemetry, TrackState};
 use crate::vision_bridge::Autopilot;
 
@@ -56,7 +57,7 @@ pub fn setup_ui(mut commands: Commands) {
                 TextBundle::from_section(
                     "[W/S] Throttle/Brake  [A/D] Steer  [SPACE] Handbrake  [R] Reset\n\
                      [P] Neural Drift Pilot (NO ESP)  [B] Sine-Wave Vision Calibration vs GT\n\
-                     [V] Toggle FSD Overlay  [C] Windshield/Chase Cam  [N] New Track  [M] Classic",
+                     [V] FSD Overlay  [C] Cam  [E] Engine Sound  [U] Mute  [N] New Track  [M] Classic",
                     TextStyle {
                         font_size: 13.0,
                         color: Color::srgb(0.88, 0.92, 0.98),
@@ -73,12 +74,18 @@ pub fn update_ui_system(
     cam_mode: Res<CameraMode>,
     track_state: Res<TrackState>,
     autopilot: Res<Autopilot>,
+    audio: Option<Res<EngineAudioState>>,
     mut query: Query<&mut Text, With<TelemetryText>>,
 ) {
     let mu = imu.current_surface.friction_coefficient();
     let cam_str = match *cam_mode {
         CameraMode::HoodWideAngle => "Windshield-Top FSD Cam",
         CameraMode::ChaseOrbit => "Chase / Orbit Cam",
+    };
+    let engine_str = match audio.as_deref() {
+        Some(a) if a.is_muted() => format!("{} [MUTED]", a.preset_label()),
+        Some(a) => a.preset_label().to_string(),
+        None => "Off".to_string(),
     };
     let pilot_mode = if autopilot.calibration_sine_wave {
         "SINE-WAVE VISION CALIBRATION (CAM vs GT)"
@@ -112,6 +119,7 @@ pub fn update_ui_system(
              |   Pedals / Steer : T:{:3.0}% B:{:3.0}%  Steer:{:+5.1} deg |\n\
              |   Surface / Slip : {:<19}  Slip:{:+5.1} deg|\n\
              |   Grip (mu) / Cam: {:.2}  |  {:<25} |\n\
+             |   Engine Audio   : {:<35} |\n\
              +--------------------------------------------------------+\n\
              | VISION + IMU PILOT PERCEPTION (ZERO MAP ACCESS):       |\n\
              |   Vision Lock    : {:<5} (vis {:3.0}%, cam frames: {:>4}) |\n\
@@ -140,6 +148,7 @@ pub fn update_ui_system(
             imu.body_slip_deg,
             mu,
             cam_str,
+            engine_str,
             if pt.vision_valid { "LOCK" } else { "LOST" },
             pt.vision_visibility * 100.0,
             autopilot.frames_received,

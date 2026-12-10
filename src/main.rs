@@ -1,3 +1,4 @@
+mod audio;
 mod fsd_viz;
 mod render;
 mod sim;
@@ -134,6 +135,7 @@ fn main() {
             start_calibration: start_calibrate,
         })
         .add_plugins(fsd_viz::FsdVisualizationPlugin)
+        .add_plugins(audio::EngineAudioPlugin)
         .insert_resource(Circuit(initial_track))
         .insert_resource(initial_state)
         .insert_resource(start_cam)

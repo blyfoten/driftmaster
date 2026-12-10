@@ -1603,6 +1603,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "driftmaster-core",
+ "engine-sound",
 ]
 
 [[package]]

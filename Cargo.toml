@@ -11,6 +11,7 @@ description = "3D 4WD Rallycross Simulation with Raycast Suspension, Friction Ci
 [dependencies]
 bevy = { version = "0.14", default-features = true }
 driftmaster-core = { path = "crates/driftmaster-core" }
+engine-sound = { path = "crates/engine-sound", features = ["rodio"] }
 
 [profile.dev]
 opt-level = 1
