@@ -250,7 +250,7 @@ impl TransientBank {
         let n_comb = ((count as f64 * 0.62).round() as usize).max(1);
         let voices = (0..count)
             .map(|i| Voice {
-                noise: White::new(0x1000_0000 ^ (i as u32 * 0x9e37_79b9)),
+                noise: White::new(0x1000_0000 ^ (i as u32).wrapping_mul(0x9e37_79b9)),
                 bp_a: Biquad::bandpass(sr, 1000.0, 6.0),
                 bp_b: Biquad::bandpass(sr, 3000.0, 8.0),
                 mix_b: 0.5,
