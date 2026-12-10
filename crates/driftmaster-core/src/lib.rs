@@ -9,9 +9,15 @@
 //! The game crate on top adds rendering, input and the ECS wiring.
 
 pub mod baseline;
+pub mod camera;
+pub mod drift_pilot;
 pub mod env;
 pub mod math;
 pub mod physics;
+pub mod policy;
 pub mod track;
+pub mod trained_weights;
+pub mod vision;
+pub mod vision_net;
 
 pub use math::Transform;

@@ -1,19 +1,29 @@
+mod fsd_viz;
 mod render;
 mod sim;
 mod ui;
+mod vision_bridge;
 
+use bevy::app::AppExit;
 use bevy::prelude::*;
-use bevy::render::camera::PerspectiveProjection;
+use bevy::render::camera::{PerspectiveProjection, RenderTarget};
+use bevy::render::view::screenshot::ScreenshotManager;
+use bevy::render::view::RenderLayers;
+use bevy::window::PrimaryWindow;
 
 use driftmaster_core::physics::{apply_steer_input, Vehicle};
 use driftmaster_core::track::Track;
 
-use render::setup_track;
+use render::{setup_track, setup_world_assets_and_sky, spawn_track_world, TrackEntity, WorldAssets};
 use sim::{
-    imu_sensor_system, vehicle_physics_system, wheel_visual_system, Car, CameraMode, Circuit,
-    Telemetry, VisualWheel,
+    imu_sensor_system, surface_plume_system, vehicle_physics_system, wheel_visual_system, Car,
+    CameraMode, Circuit, PlumeSpawner, SurfacePlume, Telemetry, TrackState, VisualWheel,
 };
 use ui::{setup_ui, update_ui_system};
+use vision_bridge::{
+    autopilot_drive_system, Autopilot, SensorCameraTarget, SensorHoodCamera, VisionAutopilotPlugin,
+    SENSOR_H, SENSOR_W,
+};
 
 #[derive(Component)]
 pub struct FollowCamera;
@@ -21,31 +31,132 @@ pub struct FollowCamera;
 #[derive(Component)]
 pub struct HoodCamera;
 
+/// Optional CLI capture config for automated screenshot inspection:
+/// `driftmaster --screenshot out.png --frames 180 --autopilot --cam chase --track 0`
+#[derive(Resource, Default)]
+struct CaptureConfig {
+    screenshot_path: Option<String>,
+    capture_frame: u32,
+    frame_count: u32,
+    captured: bool,
+    start_s: Option<f32>,
+}
+
+fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut autopilot = false;
+    let mut calibrate = false;
+    let mut cam = CameraMode::HoodWideAngle;
+    let mut track_seed = 0u64;
+    let mut capture = CaptureConfig {
+        screenshot_path: None,
+        capture_frame: 90,
+        frame_count: 0,
+        captured: false,
+        start_s: None,
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--autopilot" | "-a" => autopilot = true,
+            "--calibrate" | "-b" => calibrate = true,
+            "--cam" if i + 1 < args.len() => {
+                i += 1;
+                if args[i].eq_ignore_ascii_case("chase") {
+                    cam = CameraMode::ChaseOrbit;
+                } else {
+                    cam = CameraMode::HoodWideAngle;
+                }
+            }
+            "--track" if i + 1 < args.len() => {
+                i += 1;
+                track_seed = args[i].parse().unwrap_or(0);
+            }
+            "--start-s" if i + 1 < args.len() => {
+                i += 1;
+                capture.start_s = args[i].parse().ok();
+            }
+            "--screenshot" if i + 1 < args.len() => {
+                i += 1;
+                capture.screenshot_path = Some(args[i].clone());
+            }
+            "--frames" if i + 1 < args.len() => {
+                i += 1;
+                capture.capture_frame = args[i].parse().unwrap_or(90);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (autopilot, calibrate, cam, track_seed, capture)
+}
+
 fn main() {
+    let (start_autopilot, start_calibrate, start_cam, start_seed, capture) = parse_cli();
+
+    let (initial_track, initial_state) = if start_seed == 0 {
+        (Track::default(), TrackState::default())
+    } else {
+        (
+            Track::generate(start_seed),
+            TrackState {
+                seed: start_seed,
+                label: format!("Procedural Rallycross #{start_seed}"),
+            },
+        )
+    };
+
+    let asset_path = std::fs::canonicalize("assets")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| format!("{}/assets", env!("CARGO_MANIFEST_DIR")));
+
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "DriftMaster: 4WD Rallycross - 6-DOF IMU Telemetry (Bevy)".into(),
-                resolution: (1280.0_f32, 720.0_f32).into(),
-                ..default()
-            }),
-            ..default()
-        }))
-        // The circuit is a plain resource, built before any system runs. Swapping
-        // in a generated layout is now a one-line change here.
-        .insert_resource(Circuit(Track::default()))
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "DriftMaster: 4WD Rallycross - Camera + 6-DOF IMU Drift Pilot (Bevy)"
+                            .into(),
+                        resolution: (1280.0_f32, 720.0_f32).into(),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path: asset_path,
+                    ..default()
+                }),
+        )
+        .add_plugins(VisionAutopilotPlugin {
+            start_enabled: start_autopilot,
+            start_calibration: start_calibrate,
+        })
+        .add_plugins(fsd_viz::FsdVisualizationPlugin)
+        .insert_resource(Circuit(initial_track))
+        .insert_resource(initial_state)
+        .insert_resource(start_cam)
+        .insert_resource(capture)
         .init_resource::<Telemetry>()
-        .init_resource::<CameraMode>()
-        .add_systems(Startup, (setup_track, setup_vehicle, setup_ui))
+        .init_resource::<PlumeSpawner>()
+        .add_systems(
+            Startup,
+            (setup_world_assets_and_sky, setup_track, setup_vehicle, setup_ui).chain(),
+        )
         .add_systems(
             Update,
             (
+                track_switch_system,
                 vehicle_input_system,
+                autopilot_drive_system,
                 vehicle_physics_system,
                 wheel_visual_system,
+                surface_plume_system,
                 imu_sensor_system,
                 camera_switch_and_follow_system,
                 update_ui_system,
+                screenshot_capture_system,
             )
                 .chain(),
         )
@@ -53,43 +164,28 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// Vehicle Assembly & Multi-Camera Setup
+// Vehicle Assembly (Sculta .glb Rally Car + Wheels) & Multi-Camera Setup
 // ---------------------------------------------------------------------------
+
+fn alpine_fog() -> FogSettings {
+    FogSettings {
+        color: Color::srgba(0.66, 0.79, 0.92, 1.0),
+        falloff: FogFalloff::Linear {
+            start: 130.0,
+            end: 580.0,
+        },
+        ..default()
+    }
+}
 
 fn setup_vehicle(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     track: Res<Circuit>,
+    assets: Res<WorldAssets>,
+    sensor_target: Res<SensorCameraTarget>,
+    capture: Res<CaptureConfig>,
 ) {
-    // Rally Chassis (Body)
-    let chassis_mesh = meshes.add(Cuboid::new(1.9, 0.55, 4.2));
-    let chassis_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.88, 0.12, 0.15), // Rally Red
-        metallic: 0.6,
-        perceptual_roughness: 0.25,
-        ..default()
-    });
-
-    // Cabin / Windshield
-    let cabin_mesh = meshes.add(Cuboid::new(1.5, 0.5, 2.0));
-    let cabin_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.1, 0.12, 0.18),
-        metallic: 0.8,
-        perceptual_roughness: 0.15,
-        ..default()
-    });
-
-    // Wheel geometry and material
     let vehicle = Vehicle::rally_default();
-    let wheel_radius = vehicle.wheels[0].radius;
-    let wheel_mesh = meshes.add(Cylinder::new(wheel_radius, 0.28));
-    let wheel_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.12, 0.12, 0.12),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-
     let wheel_mounts: [Vec3; 4] = [
         vehicle.wheels[0].local_mount,
         vehicle.wheels[1].local_mount,
@@ -97,53 +193,59 @@ fn setup_vehicle(
         vehicle.wheels[3].local_mount,
     ];
 
-    // Spawn Vehicle Root on Start Grid, just clear of the settled ride height
-    let start_pos = Vec3::new(0.0, track.height(0.0, -90.0) + 0.55, -90.0);
+    let (start_pos, start_rot) = if let Some(s) = capture.start_s {
+        let pt = track.at_s(s);
+        let y = track.height(pt.pos.x, pt.pos.z) + 0.65;
+        let yaw = pt.tangent.x.atan2(pt.tangent.y);
+        (Vec3::new(pt.pos.x, y, pt.pos.z), Quat::from_rotation_y(yaw))
+    } else {
+        track.start_pose()
+    };
 
     commands
         .spawn((
-            PbrBundle {
-                mesh: chassis_mesh,
-                material: chassis_mat,
-                transform: Transform::from_translation(start_pos),
+            SpatialBundle {
+                transform: Transform::from_translation(start_pos).with_rotation(start_rot),
                 ..default()
             },
             Car(vehicle),
         ))
         .with_children(|parent| {
-            // Cabin
-            parent.spawn(PbrBundle {
-                mesh: cabin_mesh,
-                material: cabin_mat,
-                transform: Transform::from_xyz(0.0, 0.45, -0.2),
+            // Sculta-authored WRC 4WD Rally Car Chassis
+            parent.spawn(SceneBundle {
+                scene: assets.rally_car_scene.clone(),
                 ..default()
             });
 
-            // 4 Visible Wheels (oriented with axle along X axis)
-            let base_orient = Quat::from_rotation_z(1.5707963_f32);
+            // 4 Sculta-authored Gold 6-Spoke WRC Rally Wheels (axle along +X)
             for (i, &mount) in wheel_mounts.iter().enumerate() {
                 parent.spawn((
-                    PbrBundle {
-                        mesh: wheel_mesh.clone(),
-                        material: wheel_mat.clone(),
-                        transform: Transform::from_translation(mount).with_rotation(base_orient),
+                    SceneBundle {
+                        scene: assets.rally_wheel_scene.clone(),
+                        transform: Transform::from_translation(mount),
                         ..default()
                     },
                     VisualWheel { wheel_index: i },
                 ));
             }
 
-            // Wide-Angle Hood Camera (105° FOV)
+            // Windshield-top / roof-header self-driving camera mount (y=1.06, z=0.52 ->
+            // ~1.56 m above tarmac, 82 deg vertical / ~113 deg horizontal FOV, 6 deg down tilt).
+            // Both the player's Windshield Cam and the AI Sensor Cam share this exact viewpoint!
+            let pitch_drop = 14.0 * 6.0_f32.to_radians().tan();
+            let windshield_transform = Transform::from_xyz(0.0, 1.06, 0.52)
+                .looking_at(Vec3::new(0.0, 1.06 - pitch_drop, 14.52), Vec3::Y);
+
+            // Wide-Angle Windshield-Top Camera for the player viewport
             parent.spawn((
                 Camera3dBundle {
                     projection: Projection::Perspective(PerspectiveProjection {
-                        fov: 105.0_f32.to_radians(), // 105 degree wide action field of view
+                        fov: 82.0_f32.to_radians(),
                         aspect_ratio: 16.0 / 9.0,
-                        near: 0.05,
+                        near: 0.08,
                         far: 1200.0,
                     }),
-                    transform: Transform::from_xyz(0.0, 0.48, 1.5)
-                        .looking_at(Vec3::new(0.0, 0.38, 12.0), Vec3::Y),
+                    transform: windshield_transform,
                     camera: Camera {
                         is_active: true,
                         order: 0,
@@ -151,30 +253,126 @@ fn setup_vehicle(
                     },
                     ..default()
                 },
+                alpine_fog(),
+                RenderLayers::from_layers(&[0, 1]),
                 HoodCamera,
+            ));
+
+            // Dedicated Offscreen Windshield-Top Camera (160x90, 82 deg FOV) feeding
+            // the Vision CNN + 6-DOF IMU Drift Pilot live every frame, even in Chase Cam!
+            // Strictly RenderLayer 0 so FSD AR overlays on layer 1 NEVER enter raw pixels.
+            parent.spawn((
+                Camera3dBundle {
+                    projection: Projection::Perspective(PerspectiveProjection {
+                        fov: 82.0_f32.to_radians(),
+                        aspect_ratio: SENSOR_W as f32 / SENSOR_H as f32,
+                        near: 0.08,
+                        far: 900.0,
+                    }),
+                    transform: windshield_transform,
+                    camera: Camera {
+                        is_active: true,
+                        order: -1,
+                        target: RenderTarget::Image(sensor_target.0.clone()),
+                        ..default()
+                    },
+                    ..default()
+                },
+                alpine_fog(),
+                RenderLayers::layer(0),
+                SensorHoodCamera,
             ));
         });
 
     // Orbit / Chase Camera
+    let back = -(start_rot * Vec3::Z);
     commands.spawn((
         Camera3dBundle {
             projection: Projection::Perspective(PerspectiveProjection {
-                fov: 70.0_f32.to_radians(),
+                fov: 68.0_f32.to_radians(),
                 aspect_ratio: 16.0 / 9.0,
                 near: 0.1,
                 far: 1500.0,
             }),
-            transform: Transform::from_xyz(0.0, 3.5, -102.0)
-                .looking_at(start_pos + Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
+            transform: Transform::from_translation(start_pos + back * 8.0 + Vec3::new(0.0, 3.0, 0.0))
+                .looking_at(start_pos + Vec3::new(0.0, 0.8, 0.0), Vec3::Y),
             camera: Camera {
                 is_active: false,
-                order: 1,
+                order: 0,
                 ..default()
             },
             ..default()
         },
+        alpine_fog(),
+        RenderLayers::from_layers(&[0, 1]),
         FollowCamera,
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Track Switching (Classic / Procedural Circuits)
+// ---------------------------------------------------------------------------
+
+fn track_switch_system(
+    mut commands: Commands,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut circuit: ResMut<Circuit>,
+    mut track_state: ResMut<TrackState>,
+    mut autopilot: ResMut<Autopilot>,
+    assets: Res<WorldAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    track_entities: Query<Entity, With<TrackEntity>>,
+    plumes: Query<Entity, With<SurfacePlume>>,
+    mut car_query: Query<(&mut Transform, &mut Car)>,
+) {
+    let next_seed = if keyboard.just_pressed(KeyCode::KeyN) {
+        Some(track_state.seed.wrapping_add(1).max(1))
+    } else if keyboard.just_pressed(KeyCode::KeyM) {
+        Some(0)
+    } else {
+        None
+    };
+
+    let Some(seed) = next_seed else {
+        return;
+    };
+
+    for e in track_entities.iter() {
+        commands.entity(e).despawn_recursive();
+    }
+    for e in plumes.iter() {
+        commands.entity(e).despawn();
+    }
+
+    let new_track = if seed == 0 {
+        track_state.seed = 0;
+        track_state.label = "Classic Mixed-Surface Rallycross".into();
+        Track::default()
+    } else {
+        track_state.seed = seed;
+        track_state.label = format!("Procedural Rallycross #{seed}");
+        Track::generate(seed)
+    };
+
+    spawn_track_world(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &new_track,
+        &assets,
+        seed.wrapping_add(42),
+    );
+
+    let (start_pos, start_rot) = new_track.start_pose();
+    for (mut tf, mut car) in car_query.iter_mut() {
+        tf.translation = start_pos;
+        tf.rotation = start_rot;
+        car.reset();
+    }
+    autopilot.reset();
+
+    circuit.0 = new_track;
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +383,7 @@ fn vehicle_input_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut query: Query<(&mut Transform, &mut Car)>,
     mut cam_mode: ResMut<CameraMode>,
+    mut autopilot: ResMut<Autopilot>,
     track: Res<Circuit>,
     time: Res<Time>,
 ) {
@@ -198,13 +397,68 @@ fn vehicle_input_system(
         };
     }
 
+    // Autopilot (Neural Camera + 6-DOF IMU + CAN Drift Pilot) Toggle
+    if keyboard.just_pressed(KeyCode::KeyP) {
+        autopilot.enabled = !autopilot.enabled;
+        if autopilot.enabled {
+            autopilot.calibration_sine_wave = false;
+        }
+        autopilot.reset();
+    }
+
+    // Sine-Wave Vision Calibration & Ground-Truth Comparison Mode Toggle
+    if keyboard.just_pressed(KeyCode::KeyB) {
+        autopilot.calibration_sine_wave = !autopilot.calibration_sine_wave;
+        if autopilot.calibration_sine_wave {
+            autopilot.enabled = false;
+        }
+        autopilot.reset();
+    }
+
     for (mut transform, mut car) in query.iter_mut() {
-        // Reset Car
+        // Reset Car onto start line of whichever track is active
         if keyboard.just_pressed(KeyCode::KeyR) {
-            transform.translation =
-                Vec3::new(0.0, track.height(0.0, -90.0) + 0.55, -90.0);
-            transform.rotation = Quat::IDENTITY;
+            let (start_pos, start_rot) = track.start_pose();
+            transform.translation = start_pos;
+            transform.rotation = start_rot;
             car.reset();
+            autopilot.reset();
+            continue;
+        }
+
+        // Slow zero-slip sine-wave calibration sweep around centerline so the user
+        // can visually compare the camera CNN's estimated track vs actual ground truth!
+        if autopilot.calibration_sine_wave {
+            let pos = transform.translation;
+            let here = track.locate(pos.x, pos.z);
+            let look_s = here.s + 11.0;
+            let goal_pt = track.at_s(look_s);
+            let target_lat = (0.055 * look_s).sin() * (goal_pt.width * 0.25);
+            let left = Vec2::new(goal_pt.tangent.y, -goal_pt.tangent.x);
+            let aim_world = Vec3::new(
+                goal_pt.pos.x + left.x * target_lat,
+                goal_pt.pos.y,
+                goal_pt.pos.z + left.y * target_lat,
+            );
+            let rel = transform.rotation.inverse() * (aim_world - pos);
+            let dist_sq = (rel.x * rel.x + rel.z * rel.z).max(4.0);
+            let k = 2.0 * rel.x / dist_sq;
+            let delta = (car.wheelbase * k).atan();
+            let speed = car.velocity.length();
+            let max_lock = driftmaster_core::physics::max_steer_angle(speed).max(0.15);
+            let steer = (delta / max_lock).clamp(-1.0, 1.0);
+            apply_steer_input(&mut car, steer, dt);
+
+            // Gentle ~9.0 m/s (32 km/h) steady cruise — zero drifting, zero wheelspin
+            let target_v = 9.0_f32;
+            let err_v = target_v - speed;
+            car.throttle = (0.14 + err_v * 0.14).clamp(0.0, 0.40);
+            car.brake = (-err_v * 0.20).clamp(0.0, 0.50);
+            car.handbrake = false;
+            continue;
+        }
+
+        if autopilot.enabled {
             continue;
         }
 
@@ -217,7 +471,6 @@ fn vehicle_input_system(
         }
         apply_steer_input(&mut car, input, dt);
 
-        // Throttle & Brake
         car.throttle = if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
             1.0
         } else {
@@ -237,22 +490,31 @@ fn vehicle_input_system(
 // ---------------------------------------------------------------------------
 
 fn camera_switch_and_follow_system(
+    mut commands: Commands,
     cam_mode: Res<CameraMode>,
     time: Res<Time>,
     car_query: Query<&Transform, (With<Car>, Without<FollowCamera>, Without<HoodCamera>)>,
-    mut hood_cam_query: Query<&mut Camera, (With<HoodCamera>, Without<FollowCamera>)>,
-    mut follow_cam_query: Query<(&mut Camera, &mut Transform), (With<FollowCamera>, Without<HoodCamera>)>,
+    mut hood_cam_query: Query<(Entity, &mut Camera), (With<HoodCamera>, Without<FollowCamera>)>,
+    mut follow_cam_query: Query<
+        (Entity, &mut Camera, &mut Transform),
+        (With<FollowCamera>, Without<HoodCamera>),
+    >,
 ) {
     let is_hood = *cam_mode == CameraMode::HoodWideAngle;
 
-    for mut cam in hood_cam_query.iter_mut() {
+    for (entity, mut cam) in hood_cam_query.iter_mut() {
         cam.is_active = is_hood;
+        if is_hood {
+            commands.entity(entity).insert(IsDefaultUiCamera);
+        } else {
+            commands.entity(entity).remove::<IsDefaultUiCamera>();
+        }
     }
 
-    for (mut cam, mut cam_trans) in follow_cam_query.iter_mut() {
+    for (entity, mut cam, mut cam_trans) in follow_cam_query.iter_mut() {
         cam.is_active = !is_hood;
-
         if !is_hood {
+            commands.entity(entity).insert(IsDefaultUiCamera);
             if let Ok(car_trans) = car_query.get_single() {
                 let car_pos = car_trans.translation;
                 let car_back = -(car_trans.rotation * Vec3::Z);
@@ -262,6 +524,28 @@ fn camera_switch_and_follow_system(
                 cam_trans.translation = cam_trans.translation.lerp(target_pos, (8.0 * dt).min(1.0));
                 cam_trans.look_at(car_pos + Vec3::new(0.0, 0.8, 0.0), Vec3::Y);
             }
+        } else {
+            commands.entity(entity).remove::<IsDefaultUiCamera>();
         }
+    }
+}
+
+fn screenshot_capture_system(
+    mut cfg: ResMut<CaptureConfig>,
+    main_window: Query<Entity, With<PrimaryWindow>>,
+    mut screenshot_manager: ResMut<ScreenshotManager>,
+    mut exit: EventWriter<AppExit>,
+) {
+    let Some(path) = cfg.screenshot_path.clone() else {
+        return;
+    };
+    cfg.frame_count += 1;
+    if !cfg.captured && cfg.frame_count >= cfg.capture_frame {
+        if let Ok(win) = main_window.get_single() {
+            let _ = screenshot_manager.save_screenshot_to_disk(win, path);
+            cfg.captured = true;
+        }
+    } else if cfg.captured && cfg.frame_count >= cfg.capture_frame + 12 {
+        exit.send(AppExit::Success);
     }
 }

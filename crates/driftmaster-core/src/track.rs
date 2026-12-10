@@ -1,11 +1,13 @@
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 
+use crate::env::Rng;
 use crate::physics::SurfaceType;
 
 // ---------------------------------------------------------------------------
 // Continuous Rallycross Circuit Waypoints (C2 Smooth Curvature & Perfect Closure)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 pub struct TrackNode {
     pub pos: Vec3,
     pub surface: SurfaceType,
@@ -152,6 +154,7 @@ pub struct TrackPoint {
 /// The solver reaches the world only through one of these, so nothing about the
 /// track is process-global. A headless trainer can hold one `Track` per
 /// environment and step thousands of differently-shaped circuits in parallel.
+#[derive(Clone)]
 pub struct Track {
     nodes: Vec<TrackNode>,
     min_x: f32,
@@ -278,6 +281,160 @@ impl Track {
     /// The fine-sampled centreline. Mesh generation walks this.
     pub fn nodes(&self) -> &[TrackNode] {
         &self.nodes
+    }
+
+    /// Signed curvature (1/m, positive left) at each fine-sampled node.
+    pub fn curvatures(&self) -> &[f32] {
+        &self.curvature
+    }
+
+    /// Horizontal bounding box `(min_x, max_x, min_z, max_z)` of the centreline.
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+        for n in &self.nodes {
+            min_x = min_x.min(n.pos.x);
+            max_x = max_x.max(n.pos.x);
+            min_z = min_z.min(n.pos.z);
+            max_z = max_z.max(n.pos.z);
+        }
+        (min_x, max_x, min_z, max_z)
+    }
+
+    /// Spawn position and orientation on the start/finish line (`s = 0`), facing
+    /// smoothly down the track.
+    pub fn start_pose(&self) -> (Vec3, Quat) {
+        let p = self.at_s(0.0);
+        let yaw = p.tangent.x.atan2(p.tangent.y);
+        let pos = Vec3::new(p.pos.x, self.height(p.pos.x, p.pos.z) + 0.55, p.pos.z);
+        (pos, Quat::from_rotation_y(yaw))
+    }
+
+    /// Procedurally generates a varied, guaranteed-valid mixed-surface
+    /// rallycross circuit from `seed`.
+    ///
+    /// Every generated layout is a simple closed loop (turning through exactly
+    /// one revolution) with Asphalt, Gravel and Snow/Ice sectors, rolling
+    /// elevation changes, generous non-adjacent road clearance, and drivable
+    /// corner radii.
+    pub fn generate(seed: u64) -> Self {
+        use std::f32::consts::TAU;
+
+        let mut rng = Rng::new(seed ^ 0x517C_C1B7_2722_0A95);
+        for _attempt in 0..64 {
+            let n = 16usize;
+            let base_r = rng.range(125.0, 175.0);
+            let aspect_x = rng.range(0.82, 1.25);
+            let aspect_z = rng.range(0.82, 1.25);
+            let cw = if rng.unit() < 0.5 { 1.0_f32 } else { -1.0_f32 };
+
+            // Low-order Fourier radius harmonics create a natural mix of fast
+            // sweepers, hairpins, and chicanes while staying star-shaped.
+            let a2 = rng.range(12.0, 42.0);
+            let a3 = rng.range(10.0, 36.0);
+            let a4 = rng.range(6.0, 26.0);
+            let a5 = rng.range(0.0, 14.0);
+            let p2 = rng.range(0.0, TAU);
+            let p3 = rng.range(0.0, TAU);
+            let p4 = rng.range(0.0, TAU);
+            let p5 = rng.range(0.0, TAU);
+
+            // Smooth periodic elevation profile (crests, hills, hollows).
+            let h1 = rng.range(0.5, 2.8);
+            let h2 = rng.range(0.3, 1.8);
+            let h3 = rng.range(0.0, 1.0);
+            let hp1 = rng.range(0.0, TAU);
+            let hp2 = rng.range(0.0, TAU);
+            let hp3 = rng.range(0.0, TAU);
+
+            let width = rng.range(17.0, 19.5);
+
+            // Partition the loop into 3 mixed-surface sectors (always starting
+            // on Asphalt for a clean launch).
+            let asphalt_end = 4 + (rng.unit() * 2.0) as usize; // 4..6
+            let gravel_end = asphalt_end + 4 + (rng.unit() * 3.0) as usize; // +4..7
+            let snow_end = (gravel_end + 3 + (rng.unit() * 2.0) as usize).min(n - 1);
+
+            let mut waypoints = Vec::with_capacity(n);
+            for i in 0..n {
+                let theta = cw * (i as f32 / n as f32) * TAU;
+                let r = (base_r
+                    + a2 * (2.0 * theta + p2).cos()
+                    + a3 * (3.0 * theta + p3).cos()
+                    + a4 * (4.0 * theta + p4).cos()
+                    + a5 * (5.0 * theta + p5).cos())
+                .clamp(58.0, 250.0);
+
+                let x = r * theta.cos() * aspect_x;
+                let z = r * theta.sin() * aspect_z;
+                let y = h1 * (theta + hp1).sin()
+                    + h2 * (2.0 * theta + hp2).sin()
+                    + h3 * (3.0 * theta + hp3).sin();
+
+                let surface = if i < asphalt_end || i >= snow_end {
+                    SurfaceType::Asphalt
+                } else if i < gravel_end {
+                    SurfaceType::Gravel
+                } else {
+                    SurfaceType::SnowIce
+                };
+
+                waypoints.push((x, y, z, surface, width));
+            }
+
+            let track = Self::from_waypoints(&waypoints);
+            if track.validate_generated() {
+                return track;
+            }
+        }
+
+        // Guaranteed fallback (should never be reached).
+        Self::default()
+    }
+
+    /// Checks that a procedurally generated loop has safe clearance, plausible
+    /// length, drivable curvature, and turns through one clean revolution.
+    fn validate_generated(&self) -> bool {
+        let count = self.nodes.len();
+        if self.length < 650.0 || self.length > 2200.0 {
+            return false;
+        }
+
+        // Total signed curvature must equal +/- 2*pi (no figure-eights or loops).
+        let total_turn: f32 = (0..count)
+            .map(|i| {
+                let prev = (i + count - 1) % count;
+                self.curvature[i] * 0.5 * (self.seg_len[prev] + self.seg_len[i])
+            })
+            .sum();
+        if ((total_turn / std::f32::consts::TAU).abs() - 1.0).abs() > 0.03 {
+            return false;
+        }
+
+        // Tightest turn radius >= 12 m (max curvature <= 0.083 /m) so every
+        // corner is fast, flowing, and driftable without kinks.
+        if self.curvature.iter().any(|k| !k.is_finite() || k.abs() > 0.083) {
+            return false;
+        }
+
+        // Minimum horizontal separation between non-adjacent sections so
+        // shoulders and runoff never overlap.
+        let skip = 22usize;
+        let min_sep_sq = 36.0_f32 * 36.0_f32;
+        for i in 0..count {
+            for j in (i + skip)..count {
+                let wrap_dist = count - (j - i);
+                if wrap_dist < skip {
+                    continue;
+                }
+                let dx = self.nodes[i].pos.x - self.nodes[j].pos.x;
+                let dz = self.nodes[i].pos.z - self.nodes[j].pos.z;
+                if dx * dx + dz * dz < min_sep_sq {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn bucket(&self, x: f32, z: f32) -> Option<&[u32]> {
@@ -699,5 +856,43 @@ lap length   : {:.1} m over {count} nodes", track.length());
         assert!(p.s.is_finite() && p.s >= 0.0 && p.s < track.length());
         assert!(p.lateral.is_finite() && p.lateral.abs() > 1_000.0);
         assert!(p.width > 0.0);
+    }
+
+    #[test]
+    fn procedural_tracks_are_valid_closed_mixed_surface_circuits() {
+        for seed in 1..=16u64 {
+            let track = Track::generate(seed);
+            assert!(
+                track.length() >= 650.0 && track.length() <= 2200.0,
+                "seed {seed} implausible length {}",
+                track.length()
+            );
+
+            let count = track.nodes.len();
+            let total_turn: f32 = (0..count)
+                .map(|i| {
+                    let prev = (i + count - 1) % count;
+                    track.curvature[i] * 0.5 * (track.seg_len[prev] + track.seg_len[i])
+                })
+                .sum();
+            let turns = total_turn / std::f32::consts::TAU;
+            assert!(
+                (turns.abs() - 1.0).abs() < 0.03,
+                "seed {seed} turned through {turns} revolutions"
+            );
+
+            let has_asphalt = track.nodes.iter().any(|n| n.surface == SurfaceType::Asphalt);
+            let has_gravel = track.nodes.iter().any(|n| n.surface == SurfaceType::Gravel);
+            let has_snow = track.nodes.iter().any(|n| n.surface == SurfaceType::SnowIce);
+            assert!(
+                has_asphalt && has_gravel && has_snow,
+                "seed {seed} missing surface variety"
+            );
+
+            let (pos, rot) = track.start_pose();
+            assert!(pos.is_finite() && rot.is_finite());
+            let back = track.locate(pos.x, pos.z);
+            assert!(back.lateral.abs() < 0.5, "seed {seed} start off centreline");
+        }
     }
 }

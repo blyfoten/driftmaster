@@ -6,12 +6,13 @@
 //! drive the solver from frame time.
 
 use bevy::prelude::*;
-use std::f32::consts::PI;
 
 use driftmaster_core::physics::{
     self, ImuSensorData, SurfaceType, Vehicle, GRAVITY, MAX_SUBSTEPS, PHYSICS_DT,
 };
 use driftmaster_core::track::Track;
+
+use crate::render::WorldAssets;
 
 /// The car, as an entity component.
 #[derive(Component, Deref, DerefMut)]
@@ -48,6 +49,40 @@ pub enum CameraMode {
     ChaseOrbit,
 }
 
+/// Identifies the currently loaded circuit (0 = default hand-authored circuit,
+/// 1+ = procedurally generated seed).
+#[derive(Resource, Debug, Clone)]
+pub struct TrackState {
+    pub seed: u64,
+    pub label: String,
+}
+
+impl Default for TrackState {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            label: "Classic Mixed-Surface Rallycross".into(),
+        }
+    }
+}
+
+/// Dynamic surface plume particle (gravel dust, snow spray, or drift tyre smoke).
+#[derive(Component)]
+pub struct SurfacePlume {
+    pub velocity: Vec3,
+    pub age: f32,
+    pub lifetime: f32,
+    pub start_scale: f32,
+    pub end_scale: f32,
+}
+
+/// Throttle timer for spawning wheel plumes at a steady cadence.
+#[derive(Resource, Default)]
+pub struct PlumeSpawner {
+    pub timer: f32,
+    pub seq: u32,
+}
+
 /// Runs the fixed-step solver from frame time.
 ///
 /// Bevy's `Transform` carries a scale the solver has no use for, so the rigid
@@ -81,6 +116,9 @@ pub fn vehicle_physics_system(
 }
 
 /// Drives the visual wheel meshes from the solver state.
+///
+/// The Sculta `rally_wheel.glb` asset is authored with its axle along +X, so
+/// steering is a Y rotation and wheel spin is a direct X rotation.
 pub fn wheel_visual_system(
     car_query: Query<&Car>,
     mut wheel_query: Query<(&VisualWheel, &mut Transform), Without<Car>>,
@@ -89,8 +127,6 @@ pub fn wheel_visual_system(
         return;
     };
 
-    // Cylinder base axis is Y; rotate 90 deg about Z so the axle lies along X.
-    let base_orient = Quat::from_rotation_z(PI * 0.5);
     for (vis_wheel, mut w_transform) in wheel_query.iter_mut() {
         let wheel = &car.wheels[vis_wheel.wheel_index];
         w_transform.translation = Vec3::new(
@@ -98,9 +134,113 @@ pub fn wheel_visual_system(
             wheel.local_mount.y - (wheel.rest_length - wheel.compression),
             wheel.local_mount.z,
         );
-        w_transform.rotation = Quat::from_rotation_y(wheel.steer)
-            * Quat::from_rotation_x(wheel.angular_rotation)
-            * base_orient;
+        w_transform.rotation =
+            Quat::from_rotation_y(wheel.steer) * Quat::from_rotation_x(wheel.angular_rotation);
+    }
+}
+
+/// Spawns and animates gravel dust, snow spray, and asphalt drift smoke behind
+/// slipping rear tyres.
+pub fn surface_plume_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    circuit: Res<Circuit>,
+    assets: Res<WorldAssets>,
+    mut spawner: ResMut<PlumeSpawner>,
+    car_query: Query<(&Transform, &Car)>,
+    mut plumes: Query<(Entity, &mut Transform, &mut SurfacePlume), Without<Car>>,
+) {
+    let dt = time.delta_seconds();
+    if dt <= 0.0 {
+        return;
+    }
+
+    // Advance & despawn existing plumes
+    for (entity, mut tf, mut p) in plumes.iter_mut() {
+        p.age += dt;
+        if p.age >= p.lifetime {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        tf.translation += p.velocity * dt;
+        p.velocity *= (-dt * 2.2).exp();
+        p.velocity.y += 0.8 * dt;
+        let t = p.age / p.lifetime;
+        let s = p.start_scale + (p.end_scale - p.start_scale) * t;
+        tf.scale = Vec3::splat(s);
+    }
+
+    // Emit new plumes from rear wheels (indices 2 & 3) when sliding or moving on loose surfaces
+    spawner.timer += dt;
+    if spawner.timer < 0.045 {
+        return;
+    }
+    spawner.timer = 0.0;
+
+    let Ok((car_tf, car)) = car_query.get_single() else {
+        return;
+    };
+    let speed = car.velocity.length();
+    if speed < 3.5 {
+        return;
+    }
+
+    for &wi in &[2usize, 3usize] {
+        let w = &car.wheels[wi];
+        if !w.grounded {
+            continue;
+        }
+        let contact_local = Vec3::new(
+            w.local_mount.x,
+            w.local_mount.y - (w.rest_length - w.compression) - w.radius * 0.72,
+            w.local_mount.z - 0.18,
+        );
+        let world_pos = car_tf.transform_point(contact_local);
+        let surf = circuit.surface(world_pos.x, world_pos.z);
+
+        let slip_intensity = w.slip_angle.abs() * 2.2 + w.slip_ratio.abs() * 1.6;
+        let emit = match surf {
+            SurfaceType::Asphalt => slip_intensity > 0.42 || car.handbrake,
+            SurfaceType::Gravel => speed > 7.0 || slip_intensity > 0.25,
+            SurfaceType::SnowIce => speed > 6.5 || slip_intensity > 0.20,
+        };
+        if !emit {
+            continue;
+        }
+
+        spawner.seq = spawner.seq.wrapping_add(1);
+        let jitter_x = ((spawner.seq.wrapping_mul(2654435761) >> 24) as f32 / 255.0 - 0.5) * 0.35;
+        let jitter_z = ((spawner.seq.wrapping_mul(1597334677) >> 24) as f32 / 255.0 - 0.5) * 0.35;
+
+        let mat = match surf {
+            SurfaceType::Asphalt => assets.smoke_mat.clone(),
+            SurfaceType::Gravel => assets.dust_mat.clone(),
+            SurfaceType::SnowIce => assets.snow_mat.clone(),
+        };
+
+        let back = -(car_tf.rotation * Vec3::Z);
+        let vel = car.velocity * 0.18 + back * 2.2 + Vec3::new(jitter_x, 1.35 + slip_intensity.min(1.5), jitter_z);
+        let start_s = (0.45 + slip_intensity.min(1.2) * 0.25).clamp(0.45, 0.95);
+
+        commands.spawn((
+            PbrBundle {
+                mesh: assets.smoke_mesh.clone(),
+                material: mat,
+                transform: Transform::from_translation(world_pos).with_scale(Vec3::splat(start_s)),
+                ..default()
+            },
+            SurfacePlume {
+                velocity: vel,
+                age: 0.0,
+                lifetime: match surf {
+                    SurfaceType::Asphalt => 0.55,
+                    SurfaceType::Gravel => 0.95,
+                    SurfaceType::SnowIce => 0.75,
+                },
+                start_scale: start_s,
+                end_scale: start_s * 3.4,
+            },
+        ));
     }
 }
 
