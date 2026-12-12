@@ -873,18 +873,30 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         total_torque += front_arm.cross(f_front) + rear_arm.cross(f_rear);
     }
 
-    // -- Chassis floor contact, so a bottomed-out car scrapes instead of being
-    //    teleported back above the terrain.
-    for (sx, sz) in [(0.92_f32, 2.05_f32), (-0.92, 2.05), (0.92, -2.05), (-0.92, -2.05)] {
-        let corner = transform.transform_point(Vec3::new(sx, -0.28, sz));
+    // -- Chassis floor & bumper contact against the true 3D terrain normal so a
+    //    bottomed-out car scrapes and an off-road car collides realistically with
+    //    steep mountain slopes instead of tunneling through them.
+    for (sx, sy, sz) in [
+        (0.92_f32, -0.28_f32, 2.05_f32),
+        (-0.92, -0.28, 2.05),
+        (0.92, -0.28, -2.05),
+        (-0.92, -0.28, -2.05),
+        (0.0, 0.22, 2.25),
+        (0.0, 0.22, -2.25),
+    ] {
+        let corner = transform.transform_point(Vec3::new(sx, sy, sz));
         let h = track.height(corner.x, corner.z);
         if corner.y < h {
+            let g = track.sample_ground(corner.x, corner.z);
+            let n = g.normal;
             let arm = corner - pos;
             let v_pt = vel + omega.cross(arm);
-            let fn_mag = ((h - corner.y) * 260_000.0 - v_pt.y * 9_000.0).max(0.0);
-            let tangential = v_pt - Vec3::Y * v_pt.y;
-            let friction = -tangential.normalize_or_zero() * fn_mag * 0.40;
-            let f = Vec3::Y * fn_mag + friction;
+            let pen = ((h - corner.y) * n.y.max(0.25)).min(1.8);
+            let v_n = v_pt.dot(n);
+            let fn_mag = (pen * 260_000.0 - v_n * 11_000.0).max(0.0);
+            let tangential = v_pt - n * v_n;
+            let friction = -tangential.normalize_or_zero() * fn_mag * 0.45;
+            let f = n * fn_mag + friction;
             total_force += f;
             total_torque += arm.cross(f);
         }

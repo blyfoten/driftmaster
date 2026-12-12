@@ -100,11 +100,18 @@ fn main() {
     let (initial_track, initial_state) = if start_seed == 0 {
         (Track::default(), TrackState::default())
     } else {
+        let trk = Track::generate(start_seed);
+        let (lo_y, hi_y) = trk.elevation_span();
+        let label = format!(
+            "#{start_seed} {} (dAlt {:.0}m)",
+            trk.topology().archetype.label(),
+            hi_y - lo_y
+        );
         (
-            Track::generate(start_seed),
+            trk,
             TrackState {
                 seed: start_seed,
-                label: format!("Procedural Rallycross #{start_seed}"),
+                label,
             },
         )
     };
@@ -171,10 +178,10 @@ fn main() {
 
 fn alpine_fog() -> FogSettings {
     FogSettings {
-        color: Color::srgba(0.66, 0.79, 0.92, 1.0),
+        color: Color::srgba(0.68, 0.80, 0.93, 1.0),
         falloff: FogFalloff::Linear {
-            start: 130.0,
-            end: 580.0,
+            start: 185.0,
+            end: 1180.0,
         },
         ..default()
     }
@@ -245,7 +252,7 @@ fn setup_vehicle(
                         fov: 82.0_f32.to_radians(),
                         aspect_ratio: 16.0 / 9.0,
                         near: 0.08,
-                        far: 1200.0,
+                        far: 2400.0,
                     }),
                     transform: windshield_transform,
                     camera: Camera {
@@ -294,7 +301,7 @@ fn setup_vehicle(
                 fov: 68.0_f32.to_radians(),
                 aspect_ratio: 16.0 / 9.0,
                 near: 0.1,
-                far: 1500.0,
+                far: 2400.0,
             }),
             transform: Transform::from_translation(start_pos + back * 8.0 + Vec3::new(0.0, 3.0, 0.0))
                 .looking_at(start_pos + Vec3::new(0.0, 0.8, 0.0), Vec3::Y),
@@ -352,9 +359,15 @@ fn track_switch_system(
         track_state.label = "Classic Mixed-Surface Rallycross".into();
         Track::default()
     } else {
+        let trk = Track::generate(seed);
+        let (lo_y, hi_y) = trk.elevation_span();
         track_state.seed = seed;
-        track_state.label = format!("Procedural Rallycross #{seed}");
-        Track::generate(seed)
+        track_state.label = format!(
+            "#{seed} {} (dAlt {:.0}m)",
+            trk.topology().archetype.label(),
+            hi_y - lo_y
+        );
+        trk
     };
 
     spawn_track_world(

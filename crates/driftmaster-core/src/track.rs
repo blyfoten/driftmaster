@@ -87,10 +87,357 @@ pub fn generate_track_spline(waypoints: &[Waypoint]) -> Vec<TrackNode> {
     nodes
 }
 
-/// Background natural terrain height function.
+/// Background natural terrain height function (legacy fallback helper).
 pub fn get_base_terrain(x: f32, z: f32) -> f32 {
     let f1 = 0.012;
     ((x * f1).sin() * (z * f1).cos() * 1.5) - 0.8
+}
+
+// ---------------------------------------------------------------------------
+// Procedural World Topology (Ridged Alpine Ranges, Valleys & Elevation Spans)
+// ---------------------------------------------------------------------------
+
+/// Landscape archetype determining mountain density, peak heights, snowline,
+/// and road elevation span for a generated rallycross stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainArchetype {
+    AlpinePass,
+    GlacierBasin,
+    HighlandRidge,
+    MountainCanyon,
+    RollingValley,
+}
+
+impl TerrainArchetype {
+    pub fn label(self) -> &'static str {
+        match self {
+            TerrainArchetype::AlpinePass => "Alpine Pass",
+            TerrainArchetype::GlacierBasin => "Glacier Basin",
+            TerrainArchetype::HighlandRidge => "Highland Ridge",
+            TerrainArchetype::MountainCanyon => "Foothill Canyon",
+            TerrainArchetype::RollingValley => "Meadow Valley",
+        }
+    }
+}
+
+/// An anisotropic ridged mountain massif placed in the surrounding world.
+#[derive(Clone, Copy, Debug)]
+pub struct MountainPeak {
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub height: f32,
+    /// Exponent controlling peak profile (< 1.2 = sharp alpine horn, > 1.5 = broad dome).
+    pub sharpness: f32,
+    /// Orientation (radians) of the massif's main geological ridge axis.
+    pub ridge_angle: f32,
+    /// Cross-axis squash factor in `(0.42..=1.0)` creating elongated mountain ridges.
+    pub ridge_aspect: f32,
+}
+
+/// Seeded surrounding world topology owned by each [`Track`], providing a
+/// single coherent source of truth for both physics off-road terrain and the
+/// 3D rendered mountains, valleys, embankments, snowlines, and tree placement.
+#[derive(Clone, Debug)]
+pub struct WorldTopology {
+    pub archetype: TerrainArchetype,
+    pub seed: u64,
+    pub snow_line_y: f32,
+    pub tree_line_y: f32,
+    pub ridge_amp: f32,
+    pub ridge_freq: f32,
+    pub valley_slope: Vec2,
+    pub tilt_cap: f32,
+    pub base_amp: f32,
+    pub base_freq: f32,
+    pub floor_offset_y: f32,
+    pub noise_offset: Vec2,
+    pub peaks: Vec<MountainPeak>,
+}
+
+#[inline]
+fn hash2d(ix: i32, iz: i32) -> f32 {
+    let mut h = (ix.wrapping_mul(374_761_393) ^ iz.wrapping_mul(668_265_263)) as u32;
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0
+}
+
+#[inline]
+fn value_noise_2d(x: f32, z: f32) -> f32 {
+    let fx = x.floor();
+    let fz = z.floor();
+    let ix = fx as i32;
+    let iz = fz as i32;
+    let tx = x - fx;
+    let tz = z - fz;
+    let ux = tx * tx * (3.0 - 2.0 * tx);
+    let uz = tz * tz * (3.0 - 2.0 * tz);
+    let n00 = hash2d(ix, iz);
+    let n10 = hash2d(ix + 1, iz);
+    let n01 = hash2d(ix, iz + 1);
+    let n11 = hash2d(ix + 1, iz + 1);
+    let nx0 = n00 + (n10 - n00) * ux;
+    let nx1 = n01 + (n11 - n01) * ux;
+    nx0 + (nx1 - nx0) * uz
+}
+
+/// 3-octave smooth fBM in `[-1, 1]`.
+#[inline]
+fn fbm3(x: f32, z: f32) -> f32 {
+    let n1 = value_noise_2d(x, z) * 2.0 - 1.0;
+    let n2 = value_noise_2d(x * 2.03 + 17.3, z * 2.03 - 11.7) * 2.0 - 1.0;
+    let n3 = value_noise_2d(x * 4.07 - 29.1, z * 4.07 + 31.4) * 2.0 - 1.0;
+    0.58 * n1 + 0.28 * n2 + 0.14 * n3
+}
+
+/// 3-octave ridged multifractal noise in `[0, 1]` for sharp alpine ridges & arêtes.
+#[inline]
+fn ridged_fbm3(x: f32, z: f32) -> f32 {
+    let r1 = 1.0 - (value_noise_2d(x, z) * 2.0 - 1.0).abs();
+    let r2 = 1.0 - (value_noise_2d(x * 2.11 + 13.7, z * 2.11 - 19.3) * 2.0 - 1.0).abs();
+    let r3 = 1.0 - (value_noise_2d(x * 4.23 - 7.1, z * 4.23 + 23.9) * 2.0 - 1.0).abs();
+    let o1 = r1 * r1;
+    let o2 = r2 * r2 * o1.max(0.25);
+    let o3 = r3 * r3 * o2.max(0.20);
+    (0.62 * o1 + 0.26 * o2 + 0.12 * o3).clamp(0.0, 1.0)
+}
+
+impl WorldTopology {
+    /// Classic scenic alpine valley surrounding the hand-authored default circuit.
+    /// Keeps the valley floor gentle to match the hand-authored `TRACK_WAYPOINTS`
+    /// elevations (`-1..+2.8 m`) while raising towering alpine peaks beyond the road.
+    pub fn classic_alpine() -> Self {
+        let mut topo =
+            Self::generate_for_bounds(0, (-25.0, 185.0, -195.0, 170.0), TerrainArchetype::AlpinePass);
+        topo.valley_slope = Vec2::ZERO;
+        topo.tilt_cap = 8.0;
+        topo.base_amp = 2.0;
+        topo.base_freq = 0.0085;
+        topo.floor_offset_y = -0.8;
+        topo.snow_line_y = 32.0;
+        topo.tree_line_y = 38.0;
+        topo
+    }
+
+    /// Generates a varied, geologically coherent surrounding world topology around
+    /// a circuit's bounding box.
+    pub fn generate_for_bounds(
+        seed: u64,
+        bounds: (f32, f32, f32, f32),
+        archetype: TerrainArchetype,
+    ) -> Self {
+        use std::f32::consts::TAU;
+        let mut rng = Rng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
+
+        let (min_x, max_x, min_z, max_z) = bounds;
+        let cx = 0.5 * (min_x + max_x);
+        let cz = 0.5 * (min_z + max_z);
+        let track_r = (0.5 * ((max_x - min_x).hypot(max_z - min_z))).max(130.0);
+
+        let (
+            n_peaks,
+            peak_h_lo,
+            peak_h_hi,
+            ridge_amp,
+            ridge_freq,
+            snow_line_y,
+            tree_line_y,
+            base_amp,
+            slope_lo,
+            slope_hi,
+            tilt_cap,
+        ) = match archetype {
+            TerrainArchetype::AlpinePass => {
+                (9usize, 105.0, 225.0, 66.0, 0.0046, 56.0, 48.0, 19.0, 0.068, 0.112, 48.0)
+            }
+            TerrainArchetype::GlacierBasin => {
+                (10, 120.0, 255.0, 78.0, 0.0050, 42.0, 38.0, 17.5, 0.062, 0.105, 46.0)
+            }
+            TerrainArchetype::HighlandRidge => {
+                (7, 80.0, 165.0, 56.0, 0.0044, 62.0, 50.0, 16.5, 0.052, 0.090, 40.0)
+            }
+            TerrainArchetype::MountainCanyon => {
+                (8, 88.0, 180.0, 62.0, 0.0060, 66.0, 54.0, 15.0, 0.048, 0.085, 38.0)
+            }
+            TerrainArchetype::RollingValley => {
+                (5, 48.0, 102.0, 30.0, 0.0040, 72.0, 58.0, 9.5, 0.022, 0.046, 22.0)
+            }
+        };
+
+        let slope_ang = rng.range(0.0, TAU);
+        let slope_mag = rng.range(slope_lo, slope_hi);
+        let valley_slope = Vec2::new(slope_ang.cos() * slope_mag, slope_ang.sin() * slope_mag);
+        let noise_offset = Vec2::new(rng.range(-400.0, 400.0), rng.range(-400.0, 400.0));
+
+        // Arrange towering hero mountain massifs around the outer basin & horizon
+        let mut peaks = Vec::with_capacity(n_peaks + 1);
+        let phase0 = rng.range(0.0, TAU);
+        for i in 0..n_peaks {
+            let frac = i as f32 / n_peaks as f32;
+            let ang = phase0 + frac * TAU + rng.range(-0.24, 0.24);
+            // Alternate closer dramatic shoulder peaks and towering background ranges
+            let dist = if i % 2 == 0 {
+                track_r + rng.range(95.0, 210.0)
+            } else {
+                track_r + rng.range(210.0, 370.0)
+            };
+            let px = cx + ang.cos() * dist;
+            let pz = cz + ang.sin() * dist;
+            let height = rng.range(peak_h_lo, peak_h_hi) * if i % 2 == 1 { 1.15 } else { 0.88 };
+            let radius = rng.range(115.0, 235.0) * (height / 140.0).clamp(0.75, 1.45);
+            let sharpness = match archetype {
+                TerrainArchetype::AlpinePass | TerrainArchetype::GlacierBasin => rng.range(1.05, 1.45),
+                TerrainArchetype::MountainCanyon => rng.range(1.10, 1.55),
+                _ => rng.range(1.35, 1.85),
+            };
+            peaks.push(MountainPeak {
+                x: px,
+                z: pz,
+                radius,
+                height,
+                sharpness,
+                ridge_angle: ang + rng.range(-0.9, 0.9),
+                ridge_aspect: rng.range(0.46, 0.88),
+            });
+        }
+
+        // Optional dramatic infield hill/crag inside the circuit center on mountainous tracks
+        if matches!(
+            archetype,
+            TerrainArchetype::AlpinePass | TerrainArchetype::GlacierBasin | TerrainArchetype::MountainCanyon
+        ) {
+            peaks.push(MountainPeak {
+                x: cx + rng.range(-25.0, 25.0),
+                z: cz + rng.range(-25.0, 25.0),
+                radius: (track_r * 0.58).clamp(55.0, 115.0),
+                height: rng.range(32.0, 64.0),
+                sharpness: rng.range(1.25, 1.65),
+                ridge_angle: rng.range(0.0, TAU),
+                ridge_aspect: rng.range(0.55, 0.90),
+            });
+        }
+
+        Self {
+            archetype,
+            seed,
+            snow_line_y,
+            tree_line_y,
+            ridge_amp,
+            ridge_freq,
+            valley_slope,
+            tilt_cap,
+            base_amp,
+            base_freq: 0.0052,
+            floor_offset_y: 0.0,
+            noise_offset,
+            peaks,
+        }
+    }
+
+    /// Smooth large-scale natural ground height of the mountain flank / rolling
+    /// foothills before steep outer alpine walls are added. Both the road elevation
+    /// and the surrounding ground share this continuous field so roads carve
+    /// naturally into real 3D hillsides without medial-axis jumps.
+    #[inline]
+    pub fn valley_floor(&self, x: f32, z: f32) -> f32 {
+        let nx = (x + self.noise_offset.x) * self.base_freq;
+        let nz = (z + self.noise_offset.y) * self.base_freq;
+        let raw_tilt = x * self.valley_slope.x + z * self.valley_slope.y;
+        let tilt = if self.tilt_cap > 1e-3 {
+            self.tilt_cap * (raw_tilt / self.tilt_cap).tanh()
+        } else {
+            0.0
+        };
+        tilt + fbm3(nx, nz) * self.base_amp + self.floor_offset_y
+    }
+
+    /// Evaluates the exact natural terrain elevation (continuous rolling foothills,
+    /// ridged alpine chains, and towering hero peaks) used identically by BOTH
+    /// off-road vehicle physics and the 3D rendered mountain mesh.
+    ///
+    /// For `road_dist <= 19.0 m`, both mountain envelopes are strictly zero so this
+    /// equals [`Self::valley_floor`] with zero discontinuity across the road shoulder.
+    pub fn natural_terrain_height(&self, x: f32, z: f32, road_dist: f32) -> f32 {
+        let valley = self.valley_floor(x, z);
+
+        // Mountain range envelope: zero on/near the road (<= 19 m), rising smoothly
+        // outside the road runoff into towering surrounding ranges and crags.
+        let mtn_t = ((road_dist - 19.0) / 115.0).clamp(0.0, 1.0);
+        let mtn_env = mtn_t * mtn_t * (3.0 - 2.0 * mtn_t);
+
+        let peak_clear = ((road_dist - 19.0) / 50.0).clamp(0.0, 1.0);
+        let peak_env = peak_clear * peak_clear * (3.0 - 2.0 * peak_clear);
+
+        if mtn_env <= 1e-5 && peak_env <= 1e-5 {
+            return valley;
+        }
+
+        let nx = (x + self.noise_offset.x) * self.ridge_freq;
+        let nz = (z + self.noise_offset.y) * self.ridge_freq;
+
+        let ridge = ridged_fbm3(nx, nz);
+        let detail = fbm3(nx * 2.6 + 5.2, nz * 2.6 - 8.4) * 0.18;
+        let mut mountain_y = valley + mtn_env * (self.ridge_amp * (0.15 + ridge + detail));
+
+        if peak_env > 1e-4 {
+            let mut peak_sum = 0.0_f32;
+            for pk in &self.peaks {
+                let dx = x - pk.x;
+                let dz = z - pk.z;
+                let max_r = pk.radius * 1.15;
+                if dx * dx + dz * dz > max_r * max_r {
+                    continue;
+                }
+                let ca = pk.ridge_angle.cos();
+                let sa = pk.ridge_angle.sin();
+                let u = dx * ca + dz * sa;
+                let v = (-dx * sa + dz * ca) / pk.ridge_aspect;
+                let rn = (u * u + v * v).sqrt() / pk.radius;
+                if rn < 1.0 {
+                    let cone = (1.0 - rn).powf(pk.sharpness);
+                    // Carve craggy geological ribs & arêtes into each peak
+                    let crag = 0.68 + 0.52 * ridged_fbm3(nx * 2.4 + pk.ridge_angle, nz * 2.4);
+                    let h = pk.height * cone * crag;
+                    // Smooth max blend between overlapping peaks (realistic mountain saddle!)
+                    peak_sum = peak_sum.max(h) + 0.22 * peak_sum.min(h);
+                }
+            }
+            mountain_y += peak_env * peak_sum;
+        }
+
+        mountain_y
+    }
+
+    /// Evaluates the rendered world terrain height at `(x, z)` given the
+    /// nearest road distance `road_dist`, road half-width `half_w`, and nearest
+    /// road elevation `road_y`.
+    ///
+    /// Sinks gently beneath the tarmac ribbon (`road_dist < half_w + 1.5`) so the
+    /// terrain mesh never z-fights through the asphalt, then matches
+    /// [`Self::natural_terrain_height`] (and thus vehicle physics) 100% identically
+    /// everywhere off-road!
+    pub fn world_terrain_height(
+        &self,
+        x: f32,
+        z: f32,
+        road_dist: f32,
+        road_y: f32,
+        half_w: f32,
+    ) -> f32 {
+        let natural_y = self.natural_terrain_height(x, z, road_dist);
+        let road_bed = road_y - 0.42;
+        let inner = half_w + 1.5;
+        let outer = half_w + SHOULDER + 1.5;
+        if road_dist <= inner {
+            road_bed
+        } else if road_dist < outer {
+            let f = (road_dist - inner) / (outer - inner);
+            let blend = f * f * (3.0 - 2.0 * f);
+            road_bed * (1.0 - blend) + natural_y * blend
+        } else {
+            natural_y
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,12 +520,16 @@ pub struct Track {
     curvature: Vec<f32>,
     /// Total closed-loop centreline length (m).
     length: f32,
+    /// Surrounding world mountains, valleys, snowline and elevation field.
+    topology: WorldTopology,
 }
 
 impl Default for Track {
     /// The hand-authored rallycross circuit.
     fn default() -> Self {
-        Self::from_waypoints(&TRACK_WAYPOINTS)
+        let mut t = Self::from_waypoints(&TRACK_WAYPOINTS);
+        t.topology = WorldTopology::classic_alpine();
+        t
     }
 }
 
@@ -263,7 +614,7 @@ impl Track {
             curvature.push(if ds > 1e-6 { dtheta / ds } else { 0.0 });
         }
 
-        Track {
+        let mut track = Track {
             nodes,
             min_x,
             min_z,
@@ -275,7 +626,54 @@ impl Track {
             tangents,
             curvature,
             length,
+            topology: WorldTopology::classic_alpine(),
+        };
+        let b = track.bounds();
+        track.topology = WorldTopology::generate_for_bounds(0, b, TerrainArchetype::AlpinePass);
+        track
+    }
+
+    /// Surrounding mountain/valley topology for this circuit.
+    pub fn topology(&self) -> &WorldTopology {
+        &self.topology
+    }
+
+    /// Minimum and maximum road centreline elevation `(min_y, max_y)` in metres.
+    pub fn elevation_span(&self) -> (f32, f32) {
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for n in &self.nodes {
+            lo = lo.min(n.pos.y);
+            hi = hi.max(n.pos.y);
         }
+        (lo, hi)
+    }
+
+    /// Full realistic surrounding world terrain height (matching physics off-road
+    /// and dipping gently under the tarmac ribbon to avoid z-fighting).
+    #[inline]
+    pub fn world_terrain_height(
+        &self,
+        x: f32,
+        z: f32,
+        road_dist: f32,
+        road_y: f32,
+        half_w: f32,
+    ) -> f32 {
+        self.topology
+            .world_terrain_height(x, z, road_dist, road_y, half_w)
+    }
+
+    /// Evaluates the exact terrain mesh height, nearest road distance, and nearest
+    /// road surface at `(x, z)` using the same unified road-distance lookup as
+    /// vehicle physics so the 3D rendered mountains and physics heightfield match
+    /// 100% everywhere off-road.
+    pub fn render_terrain_sample(&self, x: f32, z: f32) -> (f32, f32, SurfaceType) {
+        let (dist, road_y, track_w, surface) = self.nearest_road_xz(x, z);
+        let y = self
+            .topology
+            .world_terrain_height(x, z, dist, road_y, track_w * 0.5);
+        (y, dist, surface)
     }
 
     /// The fine-sampled centreline. Mesh generation walks this.
@@ -321,68 +719,163 @@ impl Track {
         use std::f32::consts::TAU;
 
         let mut rng = Rng::new(seed ^ 0x517C_C1B7_2722_0A95);
-        for _attempt in 0..64 {
+
+        // Select a landscape archetype per seed so some tracks sit in towering
+        // alpine/glacier mountain amphitheaters with big climbs and others sweep
+        // through highland ridges, canyons, or sunlit rolling valleys.
+        let archetype = match seed % 5 {
+            1 => TerrainArchetype::HighlandRidge,
+            2 => TerrainArchetype::AlpinePass,
+            3 => TerrainArchetype::GlacierBasin,
+            4 => TerrainArchetype::MountainCanyon,
+            _ => TerrainArchetype::RollingValley,
+        };
+
+        for _attempt in 0..160 {
             let n = 16usize;
-            let base_r = rng.range(125.0, 175.0);
-            let aspect_x = rng.range(0.82, 1.25);
-            let aspect_z = rng.range(0.82, 1.25);
+            let base_r = rng.range(138.0, 188.0);
+            let aspect_x = rng.range(0.84, 1.24);
+            let aspect_z = rng.range(0.84, 1.24);
             let cw = if rng.unit() < 0.5 { 1.0_f32 } else { -1.0_f32 };
 
-            // Low-order Fourier radius harmonics create a natural mix of fast
-            // sweepers, hairpins, and chicanes while staying star-shaped.
-            let a2 = rng.range(12.0, 42.0);
-            let a3 = rng.range(10.0, 36.0);
-            let a4 = rng.range(6.0, 26.0);
-            let a5 = rng.range(0.0, 14.0);
+            // Smooth C-infinity periodic Fourier radius harmonics (never hard-clamped,
+            // so the loop closure across theta = 2*pi -> 0 has zero corner kinks!).
+            let a2 = rng.range(12.0, 38.0);
+            let a3 = rng.range(8.0, 30.0);
+            let a4 = rng.range(4.0, 18.0);
+            let a5 = rng.range(0.0, 9.0);
             let p2 = rng.range(0.0, TAU);
             let p3 = rng.range(0.0, TAU);
             let p4 = rng.range(0.0, TAU);
             let p5 = rng.range(0.0, TAU);
 
-            // Smooth periodic elevation profile (crests, hills, hollows).
-            let h1 = rng.range(0.5, 2.8);
-            let h2 = rng.range(0.3, 1.8);
-            let h3 = rng.range(0.0, 1.0);
-            let hp1 = rng.range(0.0, TAU);
+            let mut raw_dr = Vec::with_capacity(n);
+            let mut min_dr = f32::MAX;
+            let mut max_dr = f32::MIN;
+            for i in 0..n {
+                let theta = cw * (i as f32 / n as f32) * TAU;
+                let dr = a2 * (2.0 * theta + p2).cos()
+                    + a3 * (3.0 * theta + p3).cos()
+                    + a4 * (4.0 * theta + p4).cos()
+                    + a5 * (5.0 * theta + p5).cos();
+                min_dr = min_dr.min(dr);
+                max_dr = max_dr.max(dr);
+                raw_dr.push(dr);
+            }
+            // Proportionally scale oscillation if needed instead of hard-clamping.
+            let mut r_scale = 1.0_f32;
+            if base_r + min_dr < 74.0 && min_dr < -1e-3 {
+                r_scale = r_scale.min((74.0 - base_r) / min_dr);
+            }
+            if base_r + max_dr > 240.0 && max_dr > 1e-3 {
+                r_scale = r_scale.min((240.0 - base_r) / max_dr);
+            }
+
+            let mut xz_pts = Vec::with_capacity(n);
+            let mut min_x = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut min_z = f32::MAX;
+            let mut max_z = f32::MIN;
+            for i in 0..n {
+                let theta = cw * (i as f32 / n as f32) * TAU;
+                let r = base_r + raw_dr[i] * r_scale;
+                let x = r * theta.cos() * aspect_x;
+                let z = r * theta.sin() * aspect_z;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+                xz_pts.push((x, z));
+            }
+
+            // Build surrounding mountain/valley topology coherent with this circuit's bounds.
+            // Because `topology.valley_floor(x, z)` is a true large-scale 3D mountain flank
+            // + foothill field (25..60 m relief across the circuit), laying the road onto it
+            // gives real dramatic climbs, crests, and plunges that carve seamlessly into the
+            // surrounding hillsides!
+            let mut topology = WorldTopology::generate_for_bounds(
+                seed ^ (_attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                (min_x, max_x, min_z, max_z),
+                archetype,
+            );
+
+            // Rotate waypoints cyclically so i = 0 sits at the lowest valley point (start grid).
+            let mut min_idx = 0usize;
+            let mut min_v = f32::MAX;
+            for (i, &(x, z)) in xz_pts.iter().enumerate() {
+                let v = topology.valley_floor(x, z);
+                if v < min_v {
+                    min_v = v;
+                    min_idx = i;
+                }
+            }
+            xz_pts.rotate_left(min_idx);
+            // Anchor valley_floor at the start/finish line to y = 0.0
+            topology.floor_offset_y -= topology.valley_floor(xz_pts[0].0, xz_pts[0].1);
+
+            // Add subtle roller-coaster crests/dips on top of the mountain flank while
+            // staying close to `valley_floor` so roadside embankments remain smooth.
+            let (u2_amp, u3_amp) = match archetype {
+                TerrainArchetype::AlpinePass | TerrainArchetype::GlacierBasin => (3.8, 2.2),
+                TerrainArchetype::HighlandRidge | TerrainArchetype::MountainCanyon => (3.2, 1.8),
+                TerrainArchetype::RollingValley => (2.4, 1.2),
+            };
+            let h2 = rng.range(u2_amp * 0.5, u2_amp);
+            let h3 = rng.range(u3_amp * 0.4, u3_amp);
             let hp2 = rng.range(0.0, TAU);
             let hp3 = rng.range(0.0, TAU);
 
+            let mut road_ys = Vec::with_capacity(n);
+            let mut max_idx = 0usize;
+            let mut max_road_y = f32::MIN;
+            for i in 0..n {
+                let (x, z) = xz_pts[i];
+                let phi = (i as f32 / n as f32) * TAU;
+                let undul = h2 * (2.0 * phi + hp2).sin() + h3 * (3.0 * phi + hp3).sin();
+                let y = topology.valley_floor(x, z) + undul;
+                if y > max_road_y {
+                    max_road_y = y;
+                    max_idx = i;
+                }
+                road_ys.push(y);
+            }
+
+            // Place the Snow/Ice pass naturally over the highest-altitude summit of the loop,
+            // Gravel on the mountain climb approaching it, and Asphalt across the valley start/finish!
+            let snow_start = max_idx.saturating_sub(1).clamp(5, n - 5);
+            let snow_len = 3 + (rng.unit() * 2.0) as usize;
+            let snow_end = (snow_start + snow_len).min(n - 2);
+            let asphalt_end = (2 + (rng.unit() * 2.0) as usize).min(snow_start - 2);
+
             let width = rng.range(17.0, 19.5);
-
-            // Partition the loop into 3 mixed-surface sectors (always starting
-            // on Asphalt for a clean launch).
-            let asphalt_end = 4 + (rng.unit() * 2.0) as usize; // 4..6
-            let gravel_end = asphalt_end + 4 + (rng.unit() * 3.0) as usize; // +4..7
-            let snow_end = (gravel_end + 3 + (rng.unit() * 2.0) as usize).min(n - 1);
-
             let mut waypoints = Vec::with_capacity(n);
             for i in 0..n {
-                let theta = cw * (i as f32 / n as f32) * TAU;
-                let r = (base_r
-                    + a2 * (2.0 * theta + p2).cos()
-                    + a3 * (3.0 * theta + p3).cos()
-                    + a4 * (4.0 * theta + p4).cos()
-                    + a5 * (5.0 * theta + p5).cos())
-                .clamp(58.0, 250.0);
-
-                let x = r * theta.cos() * aspect_x;
-                let z = r * theta.sin() * aspect_z;
-                let y = h1 * (theta + hp1).sin()
-                    + h2 * (2.0 * theta + hp2).sin()
-                    + h3 * (3.0 * theta + hp3).sin();
-
+                let (x, z) = xz_pts[i];
+                let y = road_ys[i];
                 let surface = if i < asphalt_end || i >= snow_end {
                     SurfaceType::Asphalt
-                } else if i < gravel_end {
+                } else if i < snow_start {
                     SurfaceType::Gravel
                 } else {
                     SurfaceType::SnowIce
                 };
-
                 waypoints.push((x, y, z, surface, width));
             }
 
-            let track = Self::from_waypoints(&waypoints);
+            // Place the mountain snowline realistically above the high pass summit so
+            // surrounding alpine peaks cap in snow while valleys stay green!
+            topology.snow_line_y = (max_road_y + match archetype {
+                TerrainArchetype::GlacierBasin => 12.0,
+                TerrainArchetype::AlpinePass => 22.0,
+                TerrainArchetype::HighlandRidge => 34.0,
+                TerrainArchetype::MountainCanyon => 40.0,
+                TerrainArchetype::RollingValley => 46.0,
+            })
+            .max(26.0);
+            topology.tree_line_y = (topology.snow_line_y + 8.0).max(max_road_y + 18.0);
+
+            let mut track = Self::from_waypoints(&waypoints);
+            track.topology = topology;
             if track.validate_generated() {
                 return track;
             }
@@ -392,9 +885,27 @@ impl Track {
         Self::default()
     }
 
+    /// XZ circumradius of three points (returns `f32::MAX` when nearly collinear).
+    #[inline]
+    fn circumradius_xz(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+        let ab = Vec2::new(b.x - a.x, b.z - a.z);
+        let bc = Vec2::new(c.x - b.x, c.z - b.z);
+        let ca = Vec2::new(a.x - c.x, a.z - c.z);
+        let double_area = (ab.x * (c.z - a.z) - ab.y * (c.x - a.x)).abs();
+        if double_area < 1e-4 {
+            return f32::MAX;
+        }
+        (ab.length() * bc.length() * ca.length()) / (2.0 * double_area)
+    }
+
     /// Checks that a procedurally generated loop has safe clearance, plausible
-    /// length, drivable curvature, and turns through one clean revolution.
+    /// length, smooth minimum turn radius EVERYWHERE (including across the
+    /// end-to-start wrap-around seam), drivable hill grades, and turns through
+    /// one clean revolution.
     fn validate_generated(&self) -> bool {
+        const MIN_TURN_RADIUS: f32 = 24.0;
+        const MAX_CURVATURE: f32 = 1.0 / MIN_TURN_RADIUS;
+
         let count = self.nodes.len();
         if self.length < 650.0 || self.length > 2200.0 {
             return false;
@@ -411,16 +922,61 @@ impl Track {
             return false;
         }
 
-        // Tightest turn radius >= 12 m (max curvature <= 0.083 /m) so every
-        // corner is fast, flowing, and driftable without kinks.
-        if self.curvature.iter().any(|k| !k.is_finite() || k.abs() > 0.083) {
+        // Enforce minimum centreline turn radius >= 24 m everywhere, including at
+        // i = 0 and i = count - 1 (bridging the end-to-beginning joint).
+        if self
+            .curvature
+            .iter()
+            .any(|k| !k.is_finite() || k.abs() > MAX_CURVATURE)
+        {
             return false;
+        }
+
+        // Explicit wrapped 3-point circumradius check at both local (step=1) and
+        // corner-arc (step=4) scales across EVERY node including the wrap-around joint!
+        for step in [1usize, 4usize] {
+            for i in 0..count {
+                let a = self.nodes[(i + count - step) % count].pos;
+                let b = self.nodes[i].pos;
+                let c = self.nodes[(i + step) % count].pos;
+                if Self::circumradius_xz(a, b, c) < MIN_TURN_RADIUS * 0.95 {
+                    return false;
+                }
+            }
+        }
+
+        // Dramatic yet drivable rally mountain grades (up to 15% on Asphalt/Gravel,
+        // up to 9% on high-altitude Snow/Ice passes) + smooth vertical crests across seam.
+        for i in 0..count {
+            let prev = &self.nodes[(i + count - 1) % count];
+            let a = &self.nodes[i];
+            let b = &self.nodes[(i + 1) % count];
+            let ds = self.seg_len[i].max(0.5);
+            let grade = (b.pos.y - a.pos.y).abs() / ds;
+            let max_grade = if a.surface == SurfaceType::SnowIce || b.surface == SurfaceType::SnowIce
+            {
+                0.090
+            } else {
+                0.150
+            };
+            if !grade.is_finite() || grade > max_grade {
+                return false;
+            }
+
+            // Check vertical crest/compression curvature (prev -> a -> b, wrapping at seam)
+            let ds_prev = self.seg_len[(i + count - 1) % count].max(0.5);
+            let g_in = (a.pos.y - prev.pos.y) / ds_prev;
+            let g_out = (b.pos.y - a.pos.y) / ds;
+            let vert_curv = (g_out - g_in).abs() / (0.5 * (ds_prev + ds));
+            if !vert_curv.is_finite() || vert_curv > 0.014 {
+                return false;
+            }
         }
 
         // Minimum horizontal separation between non-adjacent sections so
         // shoulders and runoff never overlap.
         let skip = 22usize;
-        let min_sep_sq = 36.0_f32 * 36.0_f32;
+        let min_sep_sq = 42.0_f32 * 42.0_f32;
         for i in 0..count {
             for j in (i + skip)..count {
                 let wrap_dist = count - (j - i);
@@ -450,16 +1006,20 @@ impl Track {
         Some(&self.buckets[cz * self.nx + cx])
     }
 
-    /// Combined elevation + surface lookup. Both used to walk the whole spline
-    /// independently; doing it once halves the work in the physics hot path.
-    pub fn query(&self, x: f32, z: f32) -> (f32, SurfaceType) {
+    /// Exact distance, road elevation, road width, and surface of the closest point
+    /// on the closed road centreline to `(x, z)`.
+    ///
+    /// Uses the fast spatial bucket grid on/near the road (`dist <= 21 m`) and falls
+    /// back seamlessly to an exact full-loop search when off-road, guaranteeing $C^0$
+    /// continuity across the entire mountain world with zero hot-path overhead on-road.
+    pub fn nearest_road_xz(&self, x: f32, z: f32) -> (f32, f32, f32, SurfaceType) {
         let count = self.nodes.len();
-
         let mut min_dist_sq = f32::MAX;
         let mut best_y = 0.0_f32;
         let mut track_w = 18.0_f32;
         let mut surface = SurfaceType::Asphalt;
 
+        // Fast path: bucket grid covers every segment within QUERY_MARGIN (22 m).
         if let Some(bucket) = self.bucket(x, z) {
             for &seg in bucket {
                 let a = &self.nodes[seg as usize];
@@ -470,8 +1030,6 @@ impl Track {
                 if len_sq < 1e-6 {
                     continue;
                 }
-
-                // Project (x, z) onto continuous line segment A-B
                 let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
                 let proj_x = a.pos.x + vx * t;
                 let proj_z = a.pos.z + vz * t;
@@ -486,29 +1044,150 @@ impl Track {
             }
         }
 
-        if min_dist_sq == f32::MAX {
-            // Nothing within the margin - pure background terrain.
-            return (get_base_terrain(x, z), SurfaceType::Gravel);
+        // If the closest hit is safely inside QUERY_MARGIN, no un-bucketed segment can be closer.
+        const SAFE_BUCKET_SQ: f32 = (QUERY_MARGIN - 0.5) * (QUERY_MARGIN - 0.5);
+        if min_dist_sq <= SAFE_BUCKET_SQ {
+            return (min_dist_sq.sqrt(), best_y, track_w, surface);
         }
 
-        let dist = min_dist_sq.sqrt();
+        // Off-road exact fallback: 2-stage search (coarse stride-4 node scan -> exact
+        // segment projection around candidates) gives identical exact distance ~12x faster.
+        let mut coarse_best = f32::MAX;
+        let mut best_k = 0usize;
+        let mut k = 0usize;
+        while k < count {
+            let p = self.nodes[k].pos;
+            let dx = x - p.x;
+            let dz = z - p.z;
+            let d2 = dx * dx + dz * dz;
+            if d2 < coarse_best {
+                coarse_best = d2;
+                best_k = k;
+            }
+            k += 4;
+        }
+        // Any segment whose coarse anchor is within `(sqrt(coarse_best) + 28 m)` could
+        // hold the true nearest point; typically only 1-2 coarse windows qualify!
+        let bound_r = coarse_best.sqrt() + 28.0;
+        let bound_sq = bound_r * bound_r;
+        let mut k = 0usize;
+        while k < count {
+            let p = self.nodes[k].pos;
+            let dx = x - p.x;
+            let dz = z - p.z;
+            if k == best_k || dx * dx + dz * dz <= bound_sq {
+                let end = (k + 4).min(count);
+                for seg in k..end {
+                    let a = &self.nodes[seg];
+                    let b = &self.nodes[(seg + 1) % count];
+                    let vx = b.pos.x - a.pos.x;
+                    let vz = b.pos.z - a.pos.z;
+                    let len_sq = vx * vx + vz * vz;
+                    if len_sq < 1e-6 {
+                        continue;
+                    }
+                    let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
+                    let proj_x = a.pos.x + vx * t;
+                    let proj_z = a.pos.z + vz * t;
+                    let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
+
+                    if dist_sq < min_dist_sq {
+                        min_dist_sq = dist_sq;
+                        best_y = a.pos.y + (b.pos.y - a.pos.y) * t;
+                        track_w = a.width + (b.width - a.width) * t;
+                        surface = if t < 0.5 { a.surface } else { b.surface };
+                    }
+                }
+            }
+            k += 4;
+        }
+
+        (min_dist_sq.sqrt(), best_y, track_w, surface)
+    }
+
+    /// Combined elevation + surface lookup used by the physics solver.
+    ///
+    /// On-road (`dist <= half_w`) returns exact road height and surface;
+    /// across the shoulder (`half_w..half_w + SHOULDER`) blends smoothly into the
+    /// valley floor; off-road (`dist > half_w + SHOULDER`) evaluates the **exact
+    /// same 3D mountain heightfield** (`WorldTopology::natural_terrain_height`)
+    /// rendered by the terrain mesh, including snow physics above the snowline!
+    pub fn query(&self, x: f32, z: f32) -> (f32, SurfaceType) {
+        let (dist, best_y, track_w, road_surface) = self.nearest_road_xz(x, z);
         let half_w = track_w * 0.5;
 
-        let height = if dist <= half_w {
-            // Exact road surface elevation across full road width
-            best_y
-        } else if dist <= half_w + SHOULDER {
-            // Smooth continuous cosine blend into terrain
+        if dist <= half_w {
+            return (best_y, road_surface);
+        }
+
+        if dist <= half_w + SHOULDER {
             let factor = (dist - half_w) / SHOULDER;
             let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
-            let t_y = get_base_terrain(x, z);
-            best_y * (1.0 - blend) + t_y * blend
-        } else {
-            get_base_terrain(x, z)
-        };
+            let t_y = self.topology.natural_terrain_height(x, z, dist);
+            let height = best_y * (1.0 - blend) + t_y * blend;
+            let surface = if dist > half_w + 3.5 {
+                SurfaceType::Gravel
+            } else {
+                road_surface
+            };
+            return (height, surface);
+        }
 
-        let surface = if dist > 14.0 { SurfaceType::Gravel } else { surface };
+        let height = self.topology.natural_terrain_height(x, z, dist);
+        let surface = if height >= self.topology.snow_line_y - 3.0 {
+            SurfaceType::SnowIce
+        } else {
+            SurfaceType::Gravel
+        };
         (height, surface)
+    }
+
+    /// Fast O(1) road-plus-valley height lookup for the headless software camera
+    /// raymarcher (skips distant mountain-peak `powf`/`ridged_fbm3` evaluation so
+    /// CPU raycasting stays fast while accurately hitting steep uphill road climbs).
+    pub fn fast_road_or_valley_height(&self, x: f32, z: f32) -> f32 {
+        let count = self.nodes.len();
+        let mut min_dist_sq = f32::MAX;
+        let mut best_y = 0.0_f32;
+        let mut track_w = 18.0_f32;
+
+        if let Some(bucket) = self.bucket(x, z) {
+            for &seg in bucket {
+                let a = &self.nodes[seg as usize];
+                let b = &self.nodes[(seg as usize + 1) % count];
+                let vx = b.pos.x - a.pos.x;
+                let vz = b.pos.z - a.pos.z;
+                let len_sq = vx * vx + vz * vz;
+                if len_sq < 1e-6 {
+                    continue;
+                }
+                let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
+                let proj_x = a.pos.x + vx * t;
+                let proj_z = a.pos.z + vz * t;
+                let dist_sq = (x - proj_x) * (x - proj_x) + (z - proj_z) * (z - proj_z);
+                if dist_sq < min_dist_sq {
+                    min_dist_sq = dist_sq;
+                    best_y = a.pos.y + (b.pos.y - a.pos.y) * t;
+                    track_w = a.width + (b.width - a.width) * t;
+                }
+            }
+        }
+
+        if min_dist_sq == f32::MAX {
+            return self.topology.valley_floor(x, z);
+        }
+        let dist = min_dist_sq.sqrt();
+        let half_w = track_w * 0.5;
+        if dist <= half_w {
+            best_y
+        } else if dist <= half_w + SHOULDER {
+            let factor = (dist - half_w) / SHOULDER;
+            let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
+            let v_y = self.topology.valley_floor(x, z);
+            best_y * (1.0 - blend) + v_y * blend
+        } else {
+            self.topology.valley_floor(x, z)
+        }
     }
 
     /// Continuous 3D elevation matching the rendered road surface across full width.
@@ -894,5 +1573,150 @@ lap length   : {:.1} m over {count} nodes", track.length());
             let back = track.locate(pos.x, pos.z);
             assert!(back.lateral.abs() < 0.5, "seed {seed} start off centreline");
         }
+    }
+
+    #[test]
+    fn procedural_tracks_generate_mountain_topology_and_altitude_spans() {
+        let mut alpine_span_sum = 0.0_f32;
+        let mut alpine_count = 0usize;
+        let mut valley_span_sum = 0.0_f32;
+        let mut valley_count = 0usize;
+
+        for seed in 1..=15u64 {
+            let track = Track::generate(seed);
+            let topo = track.topology();
+            let (min_y, max_y) = track.elevation_span();
+            let span = max_y - min_y;
+            let max_peak = topo
+                .peaks
+                .iter()
+                .map(|p| p.height)
+                .fold(0.0_f32, f32::max);
+            println!(
+                "seed {:2} {:15}: road_span={:5.1}m  peaks={:2}  max_peak={:5.1}m  snowline={:4.1}m",
+                seed,
+                topo.archetype.label(),
+                span,
+                topo.peaks.len(),
+                max_peak,
+                topo.snow_line_y,
+            );
+            assert!(span.is_finite() && span >= 3.0);
+            assert!(topo.peaks.len() >= 5, "seed {seed} should have surrounding peaks");
+            match topo.archetype {
+                TerrainArchetype::AlpinePass | TerrainArchetype::GlacierBasin => {
+                    assert!(
+                        topo.peaks.len() >= 7 && max_peak >= 110.0,
+                        "mountain seed {seed} lacks alpine massif"
+                    );
+                    alpine_span_sum += span;
+                    alpine_count += 1;
+                }
+                TerrainArchetype::RollingValley => {
+                    valley_span_sum += span;
+                    valley_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let avg_alpine = alpine_span_sum / alpine_count as f32;
+        let avg_valley = valley_span_sum / valley_count as f32;
+        assert!(
+            avg_alpine > avg_valley * 1.4 && avg_alpine >= 26.0,
+            "alpine tracks ({avg_alpine:.1}m) should have large road elevation spans vs valleys ({avg_valley:.1}m)"
+        );
+    }
+
+    #[test]
+    fn procedural_tracks_respect_min_radius_everywhere_including_seam() {
+        for seed in 1..=25u64 {
+            let track = Track::generate(seed);
+            let count = track.nodes.len();
+            for i in 0..count {
+                let k = track.curvature[i].abs();
+                let r = if k > 1e-6 { 1.0 / k } else { f32::MAX };
+                assert!(
+                    r >= 23.9,
+                    "seed {seed} node {i}/{count} tighter than 24m radius: R={r:.2}m"
+                );
+            }
+            // Explicitly verify 3-point circumradius across the end-to-start wrap-around seam
+            for step in [1usize, 4usize] {
+                for offset in [count - step, count - 1, 0, 1, step] {
+                    let i = offset % count;
+                    let a = track.nodes[(i + count - step) % count].pos;
+                    let b = track.nodes[i].pos;
+                    let c = track.nodes[(i + step) % count].pos;
+                    let r = Track::circumradius_xz(a, b, c);
+                    assert!(
+                        r >= 22.8,
+                        "seed {seed} seam step={step} idx={i}/{count} circumradius too tight: R={r:.2}m"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn offroad_physics_matches_mountain_terrain_and_blocks_tunneling() {
+        use crate::math::Transform;
+        use crate::physics::{step, Vehicle, PHYSICS_DT};
+
+        let track = Track::generate(2); // Alpine Pass
+        let peak = track
+            .topology()
+            .peaks
+            .iter()
+            .max_by(|a, b| a.height.partial_cmp(&b.height).unwrap())
+            .expect("alpine pass has peaks");
+
+        // 1. Physics query height must match the rendered terrain mesh 100% off-road,
+        //    including right up onto the towering mountain peak!
+        let (phys_peak_y, phys_peak_surf) = track.query(peak.x, peak.z);
+        let (mesh_peak_y, dist_peak, _) = track.render_terrain_sample(peak.x, peak.z);
+        assert!(dist_peak > 30.0);
+        assert!(
+            (phys_peak_y - mesh_peak_y).abs() < 1e-3,
+            "off-road physics ({phys_peak_y:.2}m) diverged from rendered mountain mesh ({mesh_peak_y:.2}m)"
+        );
+        assert!(
+            phys_peak_y > 80.0,
+            "mountain peak physics height too low ({phys_peak_y:.1}m) — car would drive through it"
+        );
+        assert_eq!(
+            phys_peak_surf,
+            SurfaceType::SnowIce,
+            "high alpine mountain summit should have Snow/Ice physics"
+        );
+
+        // 2. Drive a real Vehicle straight from the road edge directly toward the peak:
+        //    the car must stay above the mountain surface and never tunnel through it!
+        let start_pt = track.at_s(0.0);
+        let dir = Vec2::new(peak.x - start_pt.pos.x, peak.z - start_pt.pos.z).normalize();
+        let yaw = dir.x.atan2(dir.y);
+        let sx = start_pt.pos.x + dir.x * 25.0;
+        let sz = start_pt.pos.z + dir.y * 25.0;
+        let sy = track.height(sx, sz) + 0.65;
+        let mut car = Vehicle::default();
+        car.throttle = 1.0;
+        let mut xform = Transform::from_translation(Vec3::new(sx, sy, sz))
+            .with_rotation(Quat::from_rotation_y(yaw));
+
+        let mut max_car_y = sy;
+        for _ in 0..3000 {
+            step(&mut car, &mut xform, &track, PHYSICS_DT);
+            let ground_y = track.height(xform.translation.x, xform.translation.z);
+            assert!(
+                xform.translation.is_finite() && xform.translation.y >= ground_y - 0.65,
+                "car tunneled through mountain terrain! car_y={:.2} ground_y={:.2}",
+                xform.translation.y,
+                ground_y
+            );
+            max_car_y = max_car_y.max(xform.translation.y);
+        }
+        assert!(
+            max_car_y > sy + 4.0,
+            "driving off-road into mountains should physically climb the slope (start={sy:.1}m, max={max_car_y:.1}m)"
+        );
     }
 }

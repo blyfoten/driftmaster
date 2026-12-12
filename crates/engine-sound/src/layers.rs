@@ -500,24 +500,22 @@ impl TransientBank {
 // Turbo
 // ===========================================================================
 
-const TURBO_AIR_HZ: f64 = 3800.0;
-const TURBO_AIR_DB: f64 = -5.5;
-const TURBO_WHINE_MAX_HZ: f64 = 1150.0;
+const TURBO_AIR_HZ: f64 = 11500.0;
+const TURBO_AIR_DB: f64 = -4.5;
+const TURBO_WHINE_MAX_HZ: f64 = 7200.0;
 const BLADES: f64 = 11.0;
 
 fn blade_table() -> &'static [f64] {
     static T: OnceLock<Vec<f64>> = OnceLock::new();
     T.get_or_init(|| {
         let n = 2048;
+        // Real high-speed compressor blade-pass is dominated by fundamental + 2nd/3rd
+        // harmonics; keeping harmonics <= 3 also prevents aliasing up to 7.5 kHz @ 48 kHz.
         let mut v: Vec<f64> = (0..=n)
             .map(|i| {
                 let t = i as f64 / n as f64;
-                (1..=10)
-                    .map(|k| {
-                        let odd = if k % 2 == 1 { 1.25 } else { 0.8 };
-                        odd / (k as f64).powf(1.4) * (2.0 * std::f64::consts::PI * k as f64 * t).sin()
-                    })
-                    .sum::<f64>()
+                let tau = 2.0 * std::f64::consts::PI * t;
+                (tau).sin() + 0.24 * (2.0 * tau).sin() + 0.08 * (3.0 * tau).sin()
             })
             .collect();
         let m = v.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
@@ -667,7 +665,7 @@ impl TurboLayer {
     pub fn new(sr: f64, p: &EngineProfile, t: &TurboConfig) -> Self {
         let bw = BUTTERWORTH_Q_DB;
         let redline = p.redline_rpm;
-        let order = 0.5 * t.whine_order;
+        let order = t.whine_order;
         let mut s = TurboLayer {
             sr,
             inertia: clamp(t.inertia, 0.05, 3.0),
@@ -679,7 +677,7 @@ impl TurboLayer {
             screamer: t.has_screamer(),
             anti_lag: t.has_anti_lag(),
             boost_rpm: clamp(t.boost_rpm, 800.0, 9000.0).min(0.65 * redline),
-            whine_ref: clamp(redline / 120.0 * order, 200.0, TURBO_WHINE_MAX_HZ),
+            whine_ref: clamp(redline / 120.0 * order * 2.4, 1500.0, TURBO_WHINE_MAX_HZ),
             redline,
             surge_level: 1.0,
             spool: 0.0,
@@ -773,7 +771,7 @@ impl TurboLayer {
             last_pulse: 0.0,
             last_grain: 0.0,
         };
-        s.whine_hz.jump(s.whine_ref * 0.05f64.powf(1.55));
+        s.whine_hz.jump(s.whine_ref * (0.20 + 0.80 * 0.05f64.powf(1.15)));
         s
     }
 
@@ -809,23 +807,24 @@ impl TurboLayer {
         self.boost = clamp(self.spool * self.spool * (1.0 - 0.92 * self.vent), 0.0, 1.0);
 
         let sp = self.spool;
-        let whine_hz = (self.whine_ref * sp.max(0.05).powf(1.55)).max(120.0);
+        // Real turbocharger blade-pass sweeps ~1.8 kHz (idle spin) -> ~4.5 kHz (mid boost) -> ~7.2 kHz (full boost)
+        let whine_hz = (self.whine_ref * (0.20 + 0.80 * sp.max(0.05).powf(1.15))).max(1200.0);
         self.whine_hz.set(whine_hz);
         let aero = sp * sp;
         let flow = clamp(load.max(thr * 0.7), 0.0, 1.0);
-        let whine_lvl = 0.085 * aero * (0.62 + 0.38 * flow);
+        let whine_lvl = 0.065 * aero * (0.62 + 0.38 * flow);
         self.whine_gain.set(whine_lvl);
-        self.whine_noise_gain.set(0.30 * aero * (0.5 + 0.5 * flow));
+        self.whine_noise_gain.set(0.26 * aero * (0.5 + 0.5 * flow));
         self.airflow_gain.set(0.20 * (0.15 + 0.85 * sp) * sp * (0.25 + 0.75 * flow));
         self.airflow_lp_f.set(900.0 + 1300.0 * sp);
         let wander = 26.0 * (1.0 - 0.75 * sp);
         self.wander_d1.set(wander);
         self.wander_d2.set(wander * 0.4);
         self.grain_depth.set(whine_lvl * (0.55 - 0.30 * sp));
-        self.whine_drive.set(0.8 + 0.9 * sp);
+        self.whine_drive.set(0.8 + 0.5 * sp);
         self.grain_f.set(28.0 + 120.0 * sp);
-        self.shaft_f.set(clamp(whine_hz / BLADES, 4.0, 400.0));
-        self.shaft_depth.set(whine_lvl * (0.52 - 0.28 * sp));
+        self.shaft_f.set(clamp(whine_hz / BLADES, 40.0, 900.0));
+        self.shaft_depth.set(whine_lvl * (0.45 - 0.25 * sp));
         let near_ceiling = clamp((sp - 0.40) / 0.30, 0.0, 1.0) * clamp((rn - 0.40) / 0.30, 0.0, 1.0);
         let gate = near_ceiling * thr * if self.screamer { 1.3 } else { 0.7 };
         self.wg_f.set(18.0 + 12.0 * near_ceiling + 8.0 * rn);
@@ -835,17 +834,17 @@ impl TurboLayer {
         let rush = 0.10 * aero * (0.45 + 0.55 * flow);
         self.hiss_gain.set(rush);
         self.hiss_grain.set(rush * 0.65);
-        self.hiss_f.set(clamp(whine_hz * 2.2, 900.0, 4200.0));
+        self.hiss_f.set(clamp(whine_hz * 1.4, 2200.0, 10500.0));
         let near_surge = clamp((self.boost - 0.12) / 0.45, 0.0, 1.0) * thr * (1.0 - 0.75 * rn);
         let whoosh = 0.18 * (near_surge + 0.6 * self.climb * sp.sqrt());
         self.whoosh_gain.set(whoosh);
         self.whoosh_grain.set(whoosh * 0.6);
         self.whoosh_f.set(clamp(4000.0 + 3500.0 * sp, 3000.0, 8000.0));
-        let buzz = 0.08 * clamp((sp - 0.62) / 0.25, 0.0, 1.0) * flow;
-        self.buzz_f.set(clamp(whine_hz / BLADES, 20.0, 400.0));
-        self.buzz_bp_f.set(clamp(whine_hz * 1.5, 400.0, 6000.0));
+        let buzz = 0.07 * clamp((sp - 0.62) / 0.25, 0.0, 1.0) * flow;
+        self.buzz_f.set(clamp(whine_hz / BLADES, 40.0, 900.0));
+        self.buzz_bp_f.set(clamp(whine_hz * 1.15, 1000.0, 10000.0));
         self.buzz_gain.set(buzz);
-        self.hi_f.set(clamp(5000.0 + 8000.0 * sp.powf(1.4), 3000.0, 15000.0));
+        self.hi_f.set(clamp(7500.0 + 7000.0 * sp.powf(1.2), 5000.0, 15500.0));
         let hi = 0.022 * aero * (0.55 + 0.45 * flow);
         self.hi_gain.set(hi);
         self.hi_grain.set(hi * 0.4);

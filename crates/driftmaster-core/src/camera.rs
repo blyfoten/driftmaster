@@ -168,6 +168,60 @@ pub fn sample_vehicle_sensors(car: &Vehicle) -> VehicleSensors {
     }
 }
 
+/// Intersects a 3D camera ray with the actual 3D track + mountain terrain
+/// heightfield, handling downward rays, steep uphill climbs (up to ~18% grade),
+/// crests, and surrounding mountain ridges. Returns `Some(t)` on hit or `None`
+/// for open sky.
+#[inline]
+fn raycast_terrain(
+    track: &Track,
+    origin: Vec3,
+    dir: Vec3,
+    ground_under_cam: f32,
+) -> Option<f32> {
+    if dir.y >= 0.18 {
+        return None;
+    }
+
+    if dir.y <= -0.03 {
+        // Fast analytical initial guess + 2 heightfield refinements for downward rays.
+        let mut t = ((ground_under_cam - origin.y) / dir.y).clamp(0.5, 220.0);
+        for _ in 0..2 {
+            let hit = origin + dir * t;
+            let gy = track.fast_road_or_valley_height(hit.x, hit.z);
+            let err = hit.y - gy;
+            t = (t - err / dir.y).clamp(0.5, 240.0);
+        }
+        return Some(t);
+    }
+
+    // Near-horizon & uphill rays: march outward through geometric distances so
+    // steep uphill roads (up to 15% grade) ahead of the car are hit accurately
+    // instead of being clipped as sky!
+    const STEPS: [f32; 5] = [8.0, 18.0, 34.0, 60.0, 100.0];
+    let mut prev_t = 1.0_f32;
+    for &t in &STEPS {
+        let p = origin + dir * t;
+        let gy = track.fast_road_or_valley_height(p.x, p.z);
+        if p.y <= gy {
+            let mut lo = prev_t;
+            let mut hi = t;
+            for _ in 0..2 {
+                let mid = 0.5 * (lo + hi);
+                let mp = origin + dir * mid;
+                if mp.y <= track.fast_road_or_valley_height(mp.x, mp.z) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return Some(0.5 * (lo + hi));
+        }
+        prev_t = t;
+    }
+    None
+}
+
 /// Fast, engine-free software pinhole renderer for headless testing & evaluation.
 ///
 /// Renders the road ribbon, white roadside edge lines, dashed centreline,
@@ -203,23 +257,8 @@ pub fn render_hood_camera(
             let rx_cam = (cx - (px as f32 + 0.5)) / f;
             let dir = (cam_world_rot * Vec3::new(rx_cam, ry_cam, 1.0)).normalize();
 
-            let color = if dir.y >= -0.008 {
-                // Sky gradient (horizon mist -> alpine blue zenith)
-                let elev = (dir.y * 2.4).clamp(0.0, 1.0);
-                let r = 0.76 * (1.0 - elev) + 0.24 * elev;
-                let g = 0.86 * (1.0 - elev) + 0.50 * elev;
-                let b = 0.96 * (1.0 - elev) + 0.84 * elev;
-                [r, g, b]
-            } else {
-                // Two-step ray intersection against the actual 3D track/terrain heightfield
-                let mut t = ((ground_under_cam - cam_world_pos.y) / dir.y).clamp(0.5, 220.0);
-                for _ in 0..2 {
-                    let hit = cam_world_pos + dir * t;
-                    let gy = track.height(hit.x, hit.z);
-                    let err = hit.y - gy;
-                    t = (t - err / dir.y).clamp(0.5, 240.0);
-                }
-
+            let color = if let Some(t) = raycast_terrain(track, cam_world_pos, dir, ground_under_cam)
+            {
                 let hit = cam_world_pos + dir * t;
                 let fog = ((t - 120.0) / 360.0).clamp(0.0, 0.85);
                 let mut col = shade_world_point(track, hit.x, hit.z, t);
@@ -229,6 +268,13 @@ pub fn render_hood_camera(
                 col[1] = col[1] * (1.0 - fog) + 0.79 * fog;
                 col[2] = col[2] * (1.0 - fog) + 0.92 * fog;
                 col
+            } else {
+                // Sky gradient (horizon mist -> alpine blue zenith)
+                let elev = (dir.y.max(0.0) * 2.4).clamp(0.0, 1.0);
+                let r = 0.76 * (1.0 - elev) + 0.24 * elev;
+                let g = 0.86 * (1.0 - elev) + 0.50 * elev;
+                let b = 0.96 * (1.0 - elev) + 0.84 * elev;
+                [r, g, b]
             };
 
             let i = (py * w + px) * 3;
@@ -410,136 +456,151 @@ pub fn render_hood_camera_randomized(
             let dir = (cam_world_rot * Vec3::new(rx_cam, ry_cam, 1.0)).normalize();
             let sun_mul = 1.0 + sun_grad * ((px as f32 / w as f32) - 0.5) * 2.0;
 
-            let mut color = if dir.y >= -0.006 {
-                // Sky + distant alpine mountain ridge + horizon pine silhouettes
-                let az = dir.x.atan2(dir.z);
-                let ridge_y = hill_amp1 * (az * 2.3 + hill_ph1).sin().max(0.0)
-                    + hill_amp2 * (az * 5.7 + hill_ph2).cos().abs();
+            let mut color =
+                if let Some(t) = raycast_terrain(track, cam_world_pos, dir, ground_under_cam) {
+                    let hit = cam_world_pos + dir * t;
+                    let p = track.locate(hit.x, hit.z);
+                    let half_w = p.width * 0.5;
+                    let abs_lat = p.lateral.abs();
+                    let grain = if t < 85.0 { fast_grain(hit.x, hit.z) } else { 1.0 };
 
-                let mut col = if dir.y < ridge_y {
-                    // Distant alpine hill / snow-capped ridge (matches Bevy terrain_height_approx!)
-                    let frac = (dir.y / ridge_y.max(0.01)).clamp(0.0, 1.0);
-                    let snow_cap = ((dir.y - hill_snow_line) / 0.03).clamp(0.0, 1.0);
-                    let base_hill = [
-                        0.26 * (1.0 - frac) + 0.42 * frac,
-                        0.34 * (1.0 - frac) + 0.46 * frac,
-                        0.32 * (1.0 - frac) + 0.50 * frac,
-                    ];
-                    let hill = [
-                        base_hill[0] * (1.0 - snow_cap) + 0.80 * snow_cap,
-                        base_hill[1] * (1.0 - snow_cap) + 0.84 * snow_cap,
-                        base_hill[2] * (1.0 - snow_cap) + 0.88 * snow_cap,
-                    ];
-                    // Distance fog blend on hills
-                    let hf = 0.45 + 0.25 * hazy;
-                    [
-                        hill[0] * (1.0 - hf) + fog_col[0] * hf,
-                        hill[1] * (1.0 - hf) + fog_col[1] * hf,
-                        hill[2] * (1.0 - hf) + fog_col[2] * hf,
-                    ]
+                    let mut col = if abs_lat <= half_w {
+                        let u = (p.lateral / p.width) + 0.5;
+                        let base = match p.surface {
+                            SurfaceType::Asphalt => asphalt_col,
+                            SurfaceType::Gravel => gravel_col,
+                            SurfaceType::SnowIce => snow_col,
+                        };
+                        let rut = (-((u - 0.32) / 0.08).powi(2)).exp()
+                            + (-((u - 0.68) / 0.08).powi(2)).exp();
+                        let s = grain * (1.0 - 0.11 * rut);
+                        let mut c = [base[0] * s, base[1] * s, base[2] * s];
+
+                        let is_edge_line = (u > 0.025 && u < 0.058) || (u > 0.942 && u < 0.975);
+                        let is_center_dash = (u - 0.5).abs() < 0.011 && (p.s % 10.0) < 4.5;
+                        if is_edge_line {
+                            let line_col = [0.92, 0.93, 0.92];
+                            c[0] = c[0] * (1.0 - edge_line_alpha) + line_col[0] * edge_line_alpha;
+                            c[1] = c[1] * (1.0 - edge_line_alpha) + line_col[1] * edge_line_alpha;
+                            c[2] = c[2] * (1.0 - edge_line_alpha) + line_col[2] * edge_line_alpha;
+                        } else if is_center_dash {
+                            let dash_col = [0.86, 0.80, 0.62];
+                            c[0] =
+                                c[0] * (1.0 - center_dash_alpha) + dash_col[0] * center_dash_alpha;
+                            c[1] =
+                                c[1] * (1.0 - center_dash_alpha) + dash_col[1] * center_dash_alpha;
+                            c[2] =
+                                c[2] * (1.0 - center_dash_alpha) + dash_col[2] * center_dash_alpha;
+                        }
+                        c
+                    } else if abs_lat <= half_w + 1.25 {
+                        let stripe = ((p.s / 6.0).floor() as i32).rem_euclid(2) == 0;
+                        if stripe {
+                            let r = (0.88 * curb_sat + 0.50 * (1.0 - curb_sat)) * curb_bright;
+                            let g = (0.14 * curb_sat + 0.36 * (1.0 - curb_sat)) * curb_bright;
+                            let b = (0.12 * curb_sat + 0.35 * (1.0 - curb_sat)) * curb_bright;
+                            [r, g, b]
+                        } else {
+                            [0.92 * curb_bright, 0.93 * curb_bright, 0.94 * curb_bright]
+                        }
+                    } else if abs_lat <= half_w + 5.4 {
+                        let sh = match p.surface {
+                            SurfaceType::Asphalt => [
+                                grass_base[0] * 1.1,
+                                grass_base[1] * 0.92,
+                                grass_base[2] * 1.05,
+                            ],
+                            SurfaceType::Gravel => [
+                                grass_base[0] * 1.28,
+                                grass_base[1] * 0.88,
+                                grass_base[2] * 1.05,
+                            ],
+                            SurfaceType::SnowIce => [
+                                0.40 * snow_s + 0.08,
+                                0.47 * snow_s + 0.08,
+                                0.54 * snow_s + 0.08,
+                            ],
+                        };
+                        [sh[0] * grain, sh[1] * grain, sh[2] * grain]
+                    } else {
+                        let terr = match p.surface {
+                            SurfaceType::Asphalt => grass_base,
+                            SurfaceType::Gravel => [
+                                grass_base[0] * 1.25,
+                                grass_base[1] * 0.95,
+                                grass_base[2] * 1.08,
+                            ],
+                            SurfaceType::SnowIce => [
+                                0.46 * snow_s + 0.08,
+                                0.53 * snow_s + 0.08,
+                                0.60 * snow_s + 0.08,
+                            ],
+                        };
+                        [terr[0] * grain, terr[1] * grain, terr[2] * grain]
+                    };
+
+                    let fog = ((t - fog_start) / fog_span).clamp(0.0, 0.85);
+                    col[0] = col[0] * (1.0 - fog) + fog_col[0] * fog;
+                    col[1] = col[1] * (1.0 - fog) + fog_col[1] * fog;
+                    col[2] = col[2] * (1.0 - fog) + fog_col[2] * fog;
+                    col
                 } else {
-                    let elev = (dir.y * 2.4).clamp(0.0, 1.0);
-                    let blue_sky = [
-                        0.76 * (1.0 - elev) + 0.24 * elev,
-                        0.86 * (1.0 - elev) + 0.50 * elev,
-                        0.96 * (1.0 - elev) + 0.84 * elev,
-                    ];
-                    let pale_sky = [
-                        0.72 * (1.0 - elev) + 0.56 * elev,
-                        0.77 * (1.0 - elev) + 0.64 * elev,
-                        0.82 * (1.0 - elev) + 0.74 * elev,
-                    ];
-                    [
-                        blue_sky[0] * (1.0 - hazy) + pale_sky[0] * hazy,
-                        blue_sky[1] * (1.0 - hazy) + pale_sky[1] * hazy,
-                        blue_sky[2] * (1.0 - hazy) + pale_sky[2] * hazy,
-                    ]
-                };
+                    // Sky + distant alpine mountain ridge + horizon pine silhouettes
+                    let az = dir.x.atan2(dir.z);
+                    let ridge_y = hill_amp1 * (az * 2.3 + hill_ph1).sin().max(0.0)
+                        + hill_amp2 * (az * 5.7 + hill_ph2).cos().abs();
 
-                // Overlay distant dark pine tree silhouettes near the horizon
-                for &(tx, tw, th, dark) in trees.iter().take(n_trees) {
-                    if dir.y < th {
-                        let cone_w = tw * (1.0 - (dir.y / th).clamp(0.0, 1.0) * 0.85);
-                        if (px as f32 - tx).abs() <= cone_w {
-                            col = [dark * 0.75, dark * 1.15, dark * 0.72];
-                            break;
+                    let mut col = if dir.y < ridge_y {
+                        // Distant alpine hill / snow-capped ridge
+                        let frac = (dir.y.max(0.0) / ridge_y.max(0.01)).clamp(0.0, 1.0);
+                        let snow_cap = ((dir.y - hill_snow_line) / 0.03).clamp(0.0, 1.0);
+                        let base_hill = [
+                            0.26 * (1.0 - frac) + 0.42 * frac,
+                            0.34 * (1.0 - frac) + 0.46 * frac,
+                            0.32 * (1.0 - frac) + 0.50 * frac,
+                        ];
+                        let hill = [
+                            base_hill[0] * (1.0 - snow_cap) + 0.80 * snow_cap,
+                            base_hill[1] * (1.0 - snow_cap) + 0.84 * snow_cap,
+                            base_hill[2] * (1.0 - snow_cap) + 0.88 * snow_cap,
+                        ];
+                        let hf = 0.45 + 0.25 * hazy;
+                        [
+                            hill[0] * (1.0 - hf) + fog_col[0] * hf,
+                            hill[1] * (1.0 - hf) + fog_col[1] * hf,
+                            hill[2] * (1.0 - hf) + fog_col[2] * hf,
+                        ]
+                    } else {
+                        let elev = (dir.y.max(0.0) * 2.4).clamp(0.0, 1.0);
+                        let blue_sky = [
+                            0.76 * (1.0 - elev) + 0.24 * elev,
+                            0.86 * (1.0 - elev) + 0.50 * elev,
+                            0.96 * (1.0 - elev) + 0.84 * elev,
+                        ];
+                        let pale_sky = [
+                            0.72 * (1.0 - elev) + 0.56 * elev,
+                            0.77 * (1.0 - elev) + 0.64 * elev,
+                            0.82 * (1.0 - elev) + 0.74 * elev,
+                        ];
+                        [
+                            blue_sky[0] * (1.0 - hazy) + pale_sky[0] * hazy,
+                            blue_sky[1] * (1.0 - hazy) + pale_sky[1] * hazy,
+                            blue_sky[2] * (1.0 - hazy) + pale_sky[2] * hazy,
+                        ]
+                    };
+
+                    // Overlay distant dark pine tree silhouettes near the horizon
+                    for &(tx, tw, th, dark) in trees.iter().take(n_trees) {
+                        if dir.y < th {
+                            let cone_w = tw * (1.0 - (dir.y.max(0.0) / th).clamp(0.0, 1.0) * 0.85);
+                            if (px as f32 - tx).abs() <= cone_w {
+                                col = [dark * 0.75, dark * 1.15, dark * 0.72];
+                                break;
+                            }
                         }
                     }
-                }
-                col
-            } else {
-                let mut t = ((ground_under_cam - cam_world_pos.y) / dir.y).clamp(0.5, 220.0);
-                for _ in 0..2 {
-                    let hit = cam_world_pos + dir * t;
-                    let gy = track.height(hit.x, hit.z);
-                    let err = hit.y - gy;
-                    t = (t - err / dir.y).clamp(0.5, 240.0);
-                }
-
-                let hit = cam_world_pos + dir * t;
-                let p = track.locate(hit.x, hit.z);
-                let half_w = p.width * 0.5;
-                let abs_lat = p.lateral.abs();
-                let grain = if t < 85.0 { fast_grain(hit.x, hit.z) } else { 1.0 };
-
-                let mut col = if abs_lat <= half_w {
-                    let u = (p.lateral / p.width) + 0.5;
-                    let base = match p.surface {
-                        SurfaceType::Asphalt => asphalt_col,
-                        SurfaceType::Gravel => gravel_col,
-                        SurfaceType::SnowIce => snow_col,
-                    };
-                    let rut = (-((u - 0.32) / 0.08).powi(2)).exp()
-                        + (-((u - 0.68) / 0.08).powi(2)).exp();
-                    let s = grain * (1.0 - 0.11 * rut);
-                    let mut c = [base[0] * s, base[1] * s, base[2] * s];
-
-                    let is_edge_line = (u > 0.025 && u < 0.058) || (u > 0.942 && u < 0.975);
-                    let is_center_dash = (u - 0.5).abs() < 0.011 && (p.s % 10.0) < 4.5;
-                    if is_edge_line {
-                        let line_col = [0.92, 0.93, 0.92];
-                        c[0] = c[0] * (1.0 - edge_line_alpha) + line_col[0] * edge_line_alpha;
-                        c[1] = c[1] * (1.0 - edge_line_alpha) + line_col[1] * edge_line_alpha;
-                        c[2] = c[2] * (1.0 - edge_line_alpha) + line_col[2] * edge_line_alpha;
-                    } else if is_center_dash {
-                        let dash_col = [0.86, 0.80, 0.62];
-                        c[0] = c[0] * (1.0 - center_dash_alpha) + dash_col[0] * center_dash_alpha;
-                        c[1] = c[1] * (1.0 - center_dash_alpha) + dash_col[1] * center_dash_alpha;
-                        c[2] = c[2] * (1.0 - center_dash_alpha) + dash_col[2] * center_dash_alpha;
-                    }
-                    c
-                } else if abs_lat <= half_w + 1.25 {
-                    let stripe = ((p.s / 6.0).floor() as i32).rem_euclid(2) == 0;
-                    if stripe {
-                        let r = (0.88 * curb_sat + 0.50 * (1.0 - curb_sat)) * curb_bright;
-                        let g = (0.14 * curb_sat + 0.36 * (1.0 - curb_sat)) * curb_bright;
-                        let b = (0.12 * curb_sat + 0.35 * (1.0 - curb_sat)) * curb_bright;
-                        [r, g, b]
-                    } else {
-                        [0.92 * curb_bright, 0.93 * curb_bright, 0.94 * curb_bright]
-                    }
-                } else if abs_lat <= half_w + 5.4 {
-                    let sh = match p.surface {
-                        SurfaceType::Asphalt => [grass_base[0] * 1.1, grass_base[1] * 0.92, grass_base[2] * 1.05],
-                        SurfaceType::Gravel => [grass_base[0] * 1.28, grass_base[1] * 0.88, grass_base[2] * 1.05],
-                        SurfaceType::SnowIce => [0.40 * snow_s + 0.08, 0.47 * snow_s + 0.08, 0.54 * snow_s + 0.08],
-                    };
-                    [sh[0] * grain, sh[1] * grain, sh[2] * grain]
-                } else {
-                    let terr = match p.surface {
-                        SurfaceType::Asphalt => grass_base,
-                        SurfaceType::Gravel => [grass_base[0] * 1.25, grass_base[1] * 0.95, grass_base[2] * 1.08],
-                        SurfaceType::SnowIce => [0.46 * snow_s + 0.08, 0.53 * snow_s + 0.08, 0.60 * snow_s + 0.08],
-                    };
-                    [terr[0] * grain, terr[1] * grain, terr[2] * grain]
+                    col
                 };
-
-                let fog = ((t - fog_start) / fog_span).clamp(0.0, 0.85);
-                col[0] = col[0] * (1.0 - fog) + fog_col[0] * fog;
-                col[1] = col[1] * (1.0 - fog) + fog_col[1] * fog;
-                col[2] = col[2] * (1.0 - fog) + fog_col[2] * fog;
-                col
-            };
 
             color[0] *= sun_mul;
             color[1] *= sun_mul;
