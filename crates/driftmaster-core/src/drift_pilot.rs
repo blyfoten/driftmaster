@@ -14,7 +14,7 @@ use crate::camera::{CameraFrame, ImuSample, VehicleSensors};
 use crate::env::Action;
 use crate::physics::SurfaceType;
 use crate::policy::{build_sensor_obs, NeuralPolicy};
-use crate::vision::{perceive_road, RoadPerception, VisualInertialEstimator};
+use crate::vision::{perceive_road, RoadPerception, TemporalRoadTracker, VisualInertialEstimator};
 use crate::vision_net::RoadVisionNet;
 
 /// Live diagnostic state exposed by [`DriftPilot`] for the HUD & Tesla FSD
@@ -44,6 +44,7 @@ pub struct DriftPilot {
     policy: NeuralPolicy,
     vision_net: Option<RoadVisionNet>,
     vio: VisualInertialEstimator,
+    temporal_road: TemporalRoadTracker,
     last_road: RoadPerception,
     prev_center_px: Option<f32>,
     lost_vision_s: f32,
@@ -67,6 +68,7 @@ impl DriftPilot {
             policy,
             vision_net: RoadVisionNet::try_load_trained(),
             vio: VisualInertialEstimator::new(),
+            temporal_road: TemporalRoadTracker::new(),
             last_road: RoadPerception::default(),
             prev_center_px: None,
             lost_vision_s: 0.0,
@@ -79,6 +81,7 @@ impl DriftPilot {
 
     pub fn reset(&mut self) {
         self.vio.reset();
+        self.temporal_road.reset();
         self.last_road = RoadPerception::default();
         self.prev_center_px = None;
         self.lost_vision_s = 0.0;
@@ -116,21 +119,25 @@ impl DriftPilot {
     ) -> Action {
         let dt = dt.clamp(1e-4, 0.1);
 
-        // 1. Visual road corridor, curvature & surface perception from windshield
-        //    camera pixels using the trained CNN RoadVisionNet (fallback: classic scan).
-        let road = if let Some(ref vnet) = self.vision_net {
+        // 1. Visual road corridor, 3D elevation y(z), curvature & surface perception
+        //    from windshield camera pixels using RoadVisionNet v2 (CoordConv + ResNet),
+        //    then fused temporally via odometry-warped BEV history (strictly sensor-only!).
+        let raw_road = if let Some(ref vnet) = self.vision_net {
             vnet.predict(frame, self.vio.g_up_body)
         } else {
             perceive_road(frame, self.vio.g_up_body, self.prev_center_px)
         };
-        if road.valid {
+        if raw_road.valid {
             self.lost_vision_s = 0.0;
-            if let Some(first) = road.samples.first() {
+            let fused = self
+                .temporal_road
+                .fuse(&raw_road, self.vio.vel_body, imu.gyro_body, dt);
+            if let Some(first) = fused.samples.first() {
                 let f = frame.config.focal_px();
                 let u_est = 0.5 * frame.config.width as f32 - f * (first.x / first.z.max(2.0));
                 self.prev_center_px = Some(u_est.clamp(12.0, (frame.config.width - 12) as f32));
             }
-            self.last_road = road;
+            self.last_road = fused;
         } else {
             self.lost_vision_s += dt;
             self.prev_center_px = None;

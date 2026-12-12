@@ -4,13 +4,14 @@ mod render;
 mod sim;
 mod ui;
 mod vision_bridge;
+mod vision_recorder;
 
 use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::render::camera::{PerspectiveProjection, RenderTarget};
 use bevy::render::view::screenshot::ScreenshotManager;
 use bevy::render::view::RenderLayers;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PresentMode, PrimaryWindow};
 
 use driftmaster_core::physics::{apply_steer_input, Vehicle};
 use driftmaster_core::track::Track;
@@ -41,6 +42,7 @@ struct CaptureConfig {
     frame_count: u32,
     captured: bool,
     start_s: Option<f32>,
+    record_vision_path: Option<String>,
 }
 
 fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
@@ -55,6 +57,7 @@ fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
         frame_count: 0,
         captured: false,
         start_s: None,
+        record_vision_path: None,
     };
 
     let mut i = 1;
@@ -82,6 +85,10 @@ fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
                 i += 1;
                 capture.screenshot_path = Some(args[i].clone());
             }
+            "--record-vision" if i + 1 < args.len() => {
+                i += 1;
+                capture.record_vision_path = Some(args[i].clone());
+            }
             "--frames" if i + 1 < args.len() => {
                 i += 1;
                 capture.capture_frame = args[i].parse().unwrap_or(90);
@@ -96,6 +103,7 @@ fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
 
 fn main() {
     let (start_autopilot, start_calibrate, start_cam, start_seed, capture) = parse_cli();
+    let record_vision_path = capture.record_vision_path.clone();
 
     let (initial_track, initial_state) = if start_seed == 0 {
         (Track::default(), TrackState::default())
@@ -120,56 +128,95 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| format!("{}/assets", env!("CARGO_MANIFEST_DIR")));
 
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "DriftMaster: 4WD Rallycross - Camera + 6-DOF IMU Drift Pilot (Bevy)"
-                            .into(),
-                        resolution: (1280.0_f32, 720.0_f32).into(),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .set(AssetPlugin {
-                    file_path: asset_path,
+    let is_recording = record_vision_path.is_some();
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: if is_recording {
+                        "DriftMaster - Recording Real Bevy GPU Vision Dataset".into()
+                    } else {
+                        "DriftMaster: 4WD Rallycross - Camera + 6-DOF IMU Drift Pilot (Bevy)"
+                            .into()
+                    },
+                    resolution: if is_recording {
+                        (320.0_f32, 180.0_f32).into()
+                    } else {
+                        (1280.0_f32, 720.0_f32).into()
+                    },
+                    present_mode: if is_recording {
+                        PresentMode::AutoNoVsync
+                    } else {
+                        PresentMode::AutoVsync
+                    },
                     ..default()
                 }),
-        )
-        .add_plugins(VisionAutopilotPlugin {
-            start_enabled: start_autopilot,
-            start_calibration: start_calibrate,
-        })
-        .add_plugins(fsd_viz::FsdVisualizationPlugin)
-        .add_plugins(audio::EngineAudioPlugin)
-        .insert_resource(Circuit(initial_track))
-        .insert_resource(initial_state)
-        .insert_resource(start_cam)
-        .insert_resource(capture)
-        .init_resource::<Telemetry>()
-        .init_resource::<PlumeSpawner>()
-        .add_systems(
-            Startup,
-            (setup_world_assets_and_sky, setup_track, setup_vehicle, setup_ui).chain(),
-        )
-        .add_systems(
-            Update,
-            (
-                track_switch_system,
-                vehicle_input_system,
-                autopilot_drive_system,
-                vehicle_physics_system,
-                wheel_visual_system,
-                surface_plume_system,
-                imu_sensor_system,
-                camera_switch_and_follow_system,
-                update_ui_system,
-                screenshot_capture_system,
+                ..default()
+            })
+            .set(AssetPlugin {
+                file_path: asset_path,
+                ..default()
+            }),
+    )
+    .add_plugins(VisionAutopilotPlugin {
+        start_enabled: start_autopilot && !is_recording,
+        start_calibration: start_calibrate && !is_recording,
+    })
+    .insert_resource(Circuit(initial_track))
+    .insert_resource(initial_state)
+    .insert_resource(start_cam)
+    .insert_resource(capture)
+    .init_resource::<Telemetry>()
+    .init_resource::<PlumeSpawner>();
+
+    if let Some(rec_path) = record_vision_path {
+        // Record Classic + 28 diverse mountain/valley procedural train tracks (seeds 15..=42)
+        // + 4 completely unseen held-out Bevy GPU validation tracks (seeds 201..=204).
+        // Leaves seeds 1..=14 (including #1, #2, #3, #5, #7, #12) 100% unseen!
+        let mut seeds: Vec<(u64, usize)> = Vec::new();
+        seeds.push((0, 450));
+        for s in 15..=42u64 {
+            seeds.push((s, 360));
+        }
+        for s in 201..=204u64 {
+            seeds.push((s, 240));
+        }
+        app.insert_resource(vision_recorder::VisionRecorder::create(&rec_path, seeds))
+            .add_systems(
+                Startup,
+                (setup_world_assets_and_sky, setup_track, setup_vehicle).chain(),
             )
-                .chain(),
-        )
-        .run();
+            .add_systems(
+                Update,
+                (autopilot_drive_system, vision_recorder::vision_record_system).chain(),
+            );
+    } else {
+        app.add_plugins(fsd_viz::FsdVisualizationPlugin)
+            .add_plugins(audio::EngineAudioPlugin)
+            .add_systems(
+                Startup,
+                (setup_world_assets_and_sky, setup_track, setup_vehicle, setup_ui).chain(),
+            )
+            .add_systems(
+                Update,
+                (
+                    track_switch_system,
+                    vehicle_input_system,
+                    autopilot_drive_system,
+                    vehicle_physics_system,
+                    wheel_visual_system,
+                    surface_plume_system,
+                    imu_sensor_system,
+                    camera_switch_and_follow_system,
+                    update_ui_system,
+                    screenshot_capture_system,
+                )
+                    .chain(),
+            );
+    }
+
+    app.run();
 }
 
 // ---------------------------------------------------------------------------

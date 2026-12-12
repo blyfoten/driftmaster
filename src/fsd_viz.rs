@@ -182,10 +182,12 @@ fn draw_fsd_3d_ar_overlay_system(
         return;
     };
 
-    // Body-frame road plane sits ~0.49 m below the chassis CG; lift AR overlay +0.14 m above tarmac
+    // Body-frame road plane sits ~0.49 m below the chassis CG; lift AR overlay +0.14 m above tarmac,
+    // and add each slice's true 3D body-frame hill elevation `y_body` so both the emerald GT and
+    // glowing CNN road hug 42 m alpine climbs and plunges!
     let ground_y_body = -0.35_f32;
-    let to_world = |x_body: f32, z_body: f32, y_lift: f32| -> Vec3 {
-        car_tf.transform_point(Vec3::new(x_body, ground_y_body + y_lift, z_body))
+    let to_world = |x_body: f32, y_body: f32, z_body: f32, y_lift: f32| -> Vec3 {
+        car_tf.transform_point(Vec3::new(x_body, ground_y_body + y_body + y_lift, z_body))
     };
 
     // In Calibration Mode ([B] / --calibrate), also draw the ACTUAL Ground-Truth road
@@ -205,11 +207,19 @@ fn draw_fsd_3d_ar_overlay_system(
             }
             let ha = a.width * 0.5;
             let hb = b.width * 0.5;
-            gizmos.line(to_world(a.x + ha, a.z, 0.16), to_world(b.x + hb, b.z, 0.16), gt_col);
-            gizmos.line(to_world(a.x - ha, a.z, 0.16), to_world(b.x - hb, b.z, 0.16), gt_col);
             gizmos.line(
-                to_world(a.x, a.z, 0.14),
-                to_world(b.x, b.z, 0.14),
+                to_world(a.x + ha, a.y, a.z, 0.16),
+                to_world(b.x + hb, b.y, b.z, 0.16),
+                gt_col,
+            );
+            gizmos.line(
+                to_world(a.x - ha, a.y, a.z, 0.16),
+                to_world(b.x - hb, b.y, b.z, 0.16),
+                gt_col,
+            );
+            gizmos.line(
+                to_world(a.x, a.y, a.z, 0.14),
+                to_world(b.x, b.y, b.z, 0.14),
                 gt_col.with_alpha(0.55),
             );
         }
@@ -220,23 +230,24 @@ fn draw_fsd_3d_ar_overlay_system(
         return;
     }
 
-    // Smooth perceived sample centerlines & widths gently for silky FSD-style AR lines
+    // Smooth perceived sample centerlines, 3D hill y(z), & widths gently for silky FSD-style AR lines
     let n = road.samples.len();
-    let smooth: Vec<(f32, f32, f32, SurfaceType)> = (0..n)
+    let smooth: Vec<(f32, f32, f32, f32, SurfaceType)> = (0..n)
         .map(|i| {
             let lo = i.saturating_sub(1);
             let hi = (i + 1).min(n - 1);
             let cnt = (hi - lo + 1) as f32;
             let sx = (lo..=hi).map(|j| road.samples[j].x).sum::<f32>() / cnt;
+            let sy = (lo..=hi).map(|j| road.samples[j].y).sum::<f32>() / cnt;
             let sw = (lo..=hi).map(|j| road.samples[j].width).sum::<f32>() / cnt;
-            (road.samples[i].z, sx, sw, road.samples[i].surface)
+            (road.samples[i].z, sx, sy, sw, road.samples[i].surface)
         })
         .collect();
 
     // Perceived left/right road boundaries & dashed centerline strictly from camera samples
     for (idx, w) in smooth.windows(2).enumerate() {
-        let (az, ax, aw, asurf) = w[0];
-        let (bz, bx, bw, _) = w[1];
+        let (az, ax, ay, aw, asurf) = w[0];
+        let (bz, bx, by, bw, _) = w[1];
         if az > 82.0 {
             break;
         }
@@ -246,13 +257,13 @@ fn draw_fsd_3d_ar_overlay_system(
 
         // Left & right glowing lane edges
         gizmos.line(
-            to_world(ax + half_a, az, 0.05),
-            to_world(bx + half_b, bz, 0.05),
+            to_world(ax + half_a, ay, az, 0.05),
+            to_world(bx + half_b, by, bz, 0.05),
             col,
         );
         gizmos.line(
-            to_world(ax - half_a, az, 0.05),
-            to_world(bx - half_b, bz, 0.05),
+            to_world(ax - half_a, ay, az, 0.05),
+            to_world(bx - half_b, by, bz, 0.05),
             col,
         );
 
@@ -260,8 +271,8 @@ fn draw_fsd_3d_ar_overlay_system(
         if idx % 5 == 0 {
             let rib_col = col.with_alpha(0.14);
             gizmos.line(
-                to_world(ax + half_a, az, 0.02),
-                to_world(ax - half_a, az, 0.02),
+                to_world(ax + half_a, ay, az, 0.02),
+                to_world(ax - half_a, ay, az, 0.02),
                 rib_col,
             );
         }
@@ -269,8 +280,8 @@ fn draw_fsd_3d_ar_overlay_system(
         // Dashed perceived centerline
         if idx % 2 == 0 {
             gizmos.line(
-                to_world(ax, az, 0.03),
-                to_world(bx, bz, 0.03),
+                to_world(ax, ay, az, 0.03),
+                to_world(bx, by, bz, 0.03),
                 Color::srgba(0.85, 0.96, 1.0, 0.40),
             );
         }
@@ -280,16 +291,17 @@ fn draw_fsd_3d_ar_overlay_system(
     if let Some(d_trans) = road.transition_dist {
         if d_trans < 54.0 {
             let cx = road.target_x_at(d_trans).unwrap_or(road.road_center_x);
+            let cy = road.target_y_at(d_trans);
             let hw = road.road_width * 0.5;
             let warn_col = surface_ar_color(road.ahead_surface);
             gizmos.line(
-                to_world(cx + hw, d_trans, 0.12),
-                to_world(cx - hw, d_trans, 0.12),
+                to_world(cx + hw, cy, d_trans, 0.12),
+                to_world(cx - hw, cy, d_trans, 0.12),
                 warn_col,
             );
             gizmos.line(
-                to_world(cx + hw, d_trans, 0.35),
-                to_world(cx - hw, d_trans, 0.35),
+                to_world(cx + hw, cy, d_trans, 0.35),
+                to_world(cx - hw, cy, d_trans, 0.35),
                 warn_col.with_alpha(0.55),
             );
         }
@@ -299,22 +311,24 @@ fn draw_fsd_3d_ar_overlay_system(
     let hw_nom = road.road_width * 0.5;
     for &(z, is_left) in &autopilot.pilot.vio().latest_curb_edges {
         let cx = road.target_x_at(z).unwrap_or(road.road_center_x);
+        let cy = road.target_y_at(z);
         let ex = if is_left { cx + hw_nom } else { cx - hw_nom };
         gizmos.line(
-            to_world(ex, z, 0.05),
-            to_world(ex, z, 0.45),
+            to_world(ex, cy, z, 0.05),
+            to_world(ex, cy, z, 0.45),
             Color::srgba(1.0, 0.25, 0.55, 0.90),
         );
     }
 
     // Tesla FSD Blue Driving Path Ribbon ("Blue Tentacle")
     // Smoothly blends the car's current steered heading/velocity out onto the camera's
-    // perceived centerline so the driver sees the exact path the neural pilot is tracking.
+    // perceived 3D centerline so the driver sees the exact path the neural pilot is tracking.
     let steer_rad = autopilot.latest_veh.steering_angle;
     let slip_rad = autopilot.pilot.vio().body_slip_rad();
-    let mut prev_c = to_world(0.0, 2.3, 0.08);
-    let mut prev_l = to_world(0.75, 2.3, 0.06);
-    let mut prev_r = to_world(-0.75, 2.3, 0.06);
+    let y0_r = road.target_y_at(2.3);
+    let mut prev_c = to_world(0.0, y0_r, 2.3, 0.08);
+    let mut prev_l = to_world(0.75, y0_r, 2.3, 0.06);
+    let mut prev_r = to_world(-0.75, y0_r, 2.3, 0.06);
 
     let max_z = road
         .samples
@@ -326,15 +340,16 @@ fn draw_fsd_3d_ar_overlay_system(
         let t = i as f32 / steps as f32;
         let z = 2.3 + t * (max_z - 2.3);
         let road_x = road.target_x_at(z).unwrap_or(road.road_center_x);
+        let road_y = road.target_y_at(z);
         // Immediate trajectory bends with steering + body slip, then smoothly merges to perceived lane
         let init_x = (z - 2.3) * (steer_rad * 0.55 - slip_rad * 0.65);
         let blend = (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0);
         let px = init_x * (1.0 - blend) + road_x * blend;
         let half_ribbon = 0.78 * (1.0 - 0.35 * t);
 
-        let cur_c = to_world(px, z, 0.08);
-        let cur_l = to_world(px + half_ribbon, z, 0.06);
-        let cur_r = to_world(px - half_ribbon, z, 0.06);
+        let cur_c = to_world(px, road_y, z, 0.08);
+        let cur_l = to_world(px + half_ribbon, road_y, z, 0.06);
+        let cur_r = to_world(px - half_ribbon, road_y, z, 0.06);
 
         let alpha = (1.0 - 0.65 * t).clamp(0.2, 0.95);
         let blue_core = Color::srgba(0.16, 0.60, 1.0, alpha);
