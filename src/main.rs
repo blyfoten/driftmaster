@@ -441,8 +441,64 @@ fn track_switch_system(
 // User Input System
 // ---------------------------------------------------------------------------
 
+/// Analog driver input merged from every connected gamepad (Xbox layout):
+/// left stick X steers, RT is throttle, LT is brake, A is the handbrake.
+/// The triggers arrive as button axes in 0..=1, so partial throttle works.
+#[derive(Default)]
+struct PadInput {
+    steer: f32,
+    throttle: f32,
+    brake: f32,
+    handbrake: bool,
+    camera: bool,
+    reset: bool,
+}
+
+const STICK_DEADZONE: f32 = 0.08;
+const TRIGGER_DEADZONE: f32 = 0.03;
+
+fn read_gamepads(
+    gamepads: &Gamepads,
+    buttons: &ButtonInput<GamepadButton>,
+    button_axes: &Axis<GamepadButton>,
+    axes: &Axis<GamepadAxis>,
+) -> PadInput {
+    let rescale = |v: f32, dz: f32| {
+        if v.abs() <= dz {
+            0.0
+        } else {
+            (v.signum() * (v.abs() - dz) / (1.0 - dz)).clamp(-1.0, 1.0)
+        }
+    };
+    let mut pad = PadInput::default();
+    for gamepad in gamepads.iter() {
+        let btn = |t| GamepadButton::new(gamepad, t);
+        let trig = |t| rescale(button_axes.get(btn(t)).unwrap_or(0.0), TRIGGER_DEADZONE).max(0.0);
+        let stick_x = axes
+            .get(GamepadAxis::new(gamepad, GamepadAxisType::LeftStickX))
+            .unwrap_or(0.0);
+        // Stick right is +X, but positive steer is LEFT (see AGENTS.md section 3).
+        let steer = -rescale(stick_x, STICK_DEADZONE);
+        if steer.abs() > pad.steer.abs() {
+            pad.steer = steer;
+        }
+        pad.throttle = pad.throttle.max(trig(GamepadButtonType::RightTrigger2));
+        pad.brake = pad.brake.max(trig(GamepadButtonType::LeftTrigger2));
+        pad.handbrake |= buttons.pressed(btn(GamepadButtonType::South))
+            || buttons.pressed(btn(GamepadButtonType::RightTrigger));
+        pad.camera |= buttons.just_pressed(btn(GamepadButtonType::North));
+        pad.reset |= buttons.just_pressed(btn(GamepadButtonType::Select));
+    }
+    pad
+}
+
+#[allow(clippy::too_many_arguments)]
 fn vehicle_input_system(
     keyboard: Res<ButtonInput<KeyCode>>,
+    gamepads: Res<Gamepads>,
+    pad_buttons: Res<ButtonInput<GamepadButton>>,
+    pad_button_axes: Res<Axis<GamepadButton>>,
+    pad_axes: Res<Axis<GamepadAxis>>,
     mut query: Query<(&mut Transform, &mut Car)>,
     mut cam_mode: ResMut<CameraMode>,
     mut autopilot: ResMut<Autopilot>,
@@ -450,9 +506,10 @@ fn vehicle_input_system(
     time: Res<Time>,
 ) {
     let dt = time.delta_seconds();
+    let pad = read_gamepads(&gamepads, &pad_buttons, &pad_button_axes, &pad_axes);
 
     // Camera Mode Toggle
-    if keyboard.just_pressed(KeyCode::KeyC) {
+    if keyboard.just_pressed(KeyCode::KeyC) || pad.camera {
         *cam_mode = match *cam_mode {
             CameraMode::HoodWideAngle => CameraMode::ChaseOrbit,
             CameraMode::ChaseOrbit => CameraMode::HoodWideAngle,
@@ -479,7 +536,7 @@ fn vehicle_input_system(
 
     for (mut transform, mut car) in query.iter_mut() {
         // Reset Car onto start line of whichever track is active
-        if keyboard.just_pressed(KeyCode::KeyR) {
+        if keyboard.just_pressed(KeyCode::KeyR) || pad.reset {
             let (start_pos, start_rot) = track.start_pose();
             transform.translation = start_pos;
             transform.rotation = start_rot;
@@ -531,19 +588,18 @@ fn vehicle_input_system(
         if keyboard.pressed(KeyCode::KeyD) || keyboard.pressed(KeyCode::ArrowRight) {
             input -= 1.0;
         }
+        // Keyboard and pad are both live; whichever asks for more wins. The
+        // pad still goes through the same rate-limited rack as the keys.
+        if pad.steer.abs() > input.abs() {
+            input = pad.steer;
+        }
         apply_steer_input(&mut car, input, dt);
 
-        car.throttle = if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
-            1.0
-        } else {
-            0.0
-        };
-        car.brake = if keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown) {
-            1.0
-        } else {
-            0.0
-        };
-        car.handbrake = keyboard.pressed(KeyCode::Space);
+        let key_throttle = keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp);
+        let key_brake = keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown);
+        car.throttle = if key_throttle { 1.0 } else { pad.throttle };
+        car.brake = if key_brake { 1.0 } else { pad.brake };
+        car.handbrake = keyboard.pressed(KeyCode::Space) || pad.handbrake;
     }
 }
 

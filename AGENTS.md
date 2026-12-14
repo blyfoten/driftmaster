@@ -73,6 +73,7 @@ read unchanged.
 - **[src/main.rs](file:///c:/git/driftmaster/src/main.rs)**:
   - Spawn coordinates: $(0.0, 0.65, -90.0)$ on the main straight.
   - Controls & Cameras: <kbd>W</kbd>/<kbd>S</kbd> (Throttle/Brake), <kbd>A</kbd>/<kbd>D</kbd> (Steering), <kbd>Space</kbd> (Handbrake), <kbd>C</kbd> (105° Hood / Chase camera), <kbd>R</kbd> (Reset).
+  - Gamepad (Xbox layout, via Bevy's gilrs backend, any number of pads merged): left stick X steers, **RT/LT are analog throttle/brake**, A or RB handbrake, Y camera, View/Back reset. Keyboard stays live alongside; the pad goes through the same `apply_steer_input` rate-limited rack.
 
 ---
 

@@ -57,7 +57,8 @@ pub fn setup_ui(mut commands: Commands) {
                 TextBundle::from_section(
                     "[W/S] Throttle/Brake  [A/D] Steer  [SPACE] Handbrake  [R] Reset\n\
                      [P] Neural Drift Pilot (NO ESP)  [B] Sine-Wave Vision Calibration vs GT\n\
-                     [V] FSD Overlay  [C] Cam  [E] Engine Sound  [U] Mute  [N] New Track  [M] Classic",
+                     [V] FSD Overlay  [C] Cam  [E] Engine Sound  [U] Mute  [N] New Track  [M] Classic\n\
+                     Pad: [LS] Steer  [RT/LT] Throttle/Brake  [A/RB] Handbrake  [Y] Cam  [View] Reset",
                     TextStyle {
                         font_size: 13.0,
                         color: Color::srgb(0.88, 0.92, 0.98),
