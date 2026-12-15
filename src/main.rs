@@ -595,10 +595,27 @@ fn vehicle_input_system(
         }
         apply_steer_input(&mut car, input, dt);
 
-        let key_throttle = keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp);
-        let key_brake = keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown);
-        car.throttle = if key_throttle { 1.0 } else { pad.throttle };
-        car.brake = if key_brake { 1.0 } else { pad.brake };
+        // Smooth analog-like pedal ramp so keyboard driving has progressive
+        // throttle/brake modulation instead of brutal 0->100% instant lockups.
+        // The pad triggers are already analog, so they pass straight through:
+        // whichever of the ramped key and the trigger asks for more wins.
+        let thr_target = if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let thr_rate = if thr_target > car.throttle { 9.0 } else { 14.0 };
+        car.throttle += (thr_target - car.throttle).clamp(-thr_rate * dt, thr_rate * dt);
+        car.throttle = car.throttle.max(pad.throttle);
+
+        let brk_target = if keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown) {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let brk_rate = if brk_target > car.brake { 8.5 } else { 15.0 };
+        car.brake += (brk_target - car.brake).clamp(-brk_rate * dt, brk_rate * dt);
+        car.brake = car.brake.max(pad.brake);
         car.handbrake = keyboard.pressed(KeyCode::Space) || pad.handbrake;
     }
 }

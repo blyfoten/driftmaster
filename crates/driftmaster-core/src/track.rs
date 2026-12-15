@@ -14,7 +14,7 @@ pub struct TrackNode {
     pub width: f32,
 }
 
-pub const TRACK_WAYPOINTS: [(f32, f32, f32, SurfaceType, f32); 17] = [
+pub const TRACK_WAYPOINTS: [(f32, f32, f32, SurfaceType, f32); 18] = [
     // 0..3: Start/Finish Main Straight (Asphalt, aligned along X = 0, moving +Z)
     (0.0,   0.0, -90.0, SurfaceType::Asphalt, 18.0),
     (0.0,   0.0, -30.0, SurfaceType::Asphalt, 18.0),
@@ -32,26 +32,43 @@ pub const TRACK_WAYPOINTS: [(f32, f32, f32, SurfaceType, f32); 17] = [
     (145.0, 0.0,    5.0, SurfaceType::Gravel,  18.0),
 
     // 10..12: Turn 3: Technical Snow/Ice S-Curves & Downhill Slopes
-    (105.0, -0.6, -35.0, SurfaceType::SnowIce, 18.0),
-    (65.0,  -1.0, -75.0, SurfaceType::SnowIce, 18.0), // Frosty hollow
-    (40.0,  -0.5, -115.0, SurfaceType::SnowIce, 18.0),
+    (122.0, -0.6,  -35.0, SurfaceType::SnowIce, 18.0),
+    (104.0, -1.0,  -72.0, SurfaceType::SnowIce, 18.0), // Frosty hollow
+    (92.0,  -0.5, -110.0, SurfaceType::SnowIce, 18.0),
 
-    // 13..16: Turn 4: Wide Smooth Sweeping Hairpin (Radius ~28m, C2 continuous)
-    (32.0,   0.0, -155.0, SurfaceType::Asphalt, 18.0), // Hairpin entry
-    (12.0,   0.0, -185.0, SurfaceType::Asphalt, 18.0), // Hairpin apex 1
-    (-14.0,  0.0, -180.0, SurfaceType::Asphalt, 18.0), // Hairpin apex 2
-    (-10.0,  0.0, -145.0, SurfaceType::Asphalt, 18.0), // Hairpin exit aligning smoothly with Start
+    // 13..17: Turn 4: Smooth R = 46 m Sweeping Rally Hairpin centered at (46, -152),
+    //         exiting dead-tangent onto the X = 0 Start/Finish straight with zero kink
+    (92.0,   0.0, -152.0, SurfaceType::Asphalt, 18.0), // Hairpin entry (0 deg)
+    (78.5,   0.0, -184.5, SurfaceType::Asphalt, 18.0), // Hairpin (-45 deg)
+    (46.0,   0.0, -198.0, SurfaceType::Asphalt, 18.0), // Hairpin apex (-90 deg)
+    (13.5,   0.0, -184.5, SurfaceType::Asphalt, 18.0), // Hairpin (-135 deg)
+    (0.0,    0.0, -152.0, SurfaceType::Asphalt, 18.0), // Hairpin exit (-180 deg, dead on X = 0)
 ];
 
-/// Catmull-Rom closed-loop spline interpolation with exact periodic wrap.
-fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let f0 = -0.5 * t3 + t2 - 0.5 * t;
-    let f1 = 1.5 * t3 - 2.5 * t2 + 1.0;
-    let f2 = -1.5 * t3 + 2.0 * t2 + 0.5 * t;
-    let f3 = 0.5 * t3 - 0.5 * t2;
-    p0 * f0 + p1 * f1 + p2 * f2 + p3 * f3
+/// Centripetal Catmull-Rom closed-loop spline interpolation (`alpha = 0.5`, Barry & Goldman).
+///
+/// Unlike uniform Catmull-Rom, centripetal parameterization is mathematically guaranteed
+/// to avoid cusps, pinched curvature spikes, or overshoot when adjacent control segments
+/// have unequal chord lengths — including across the last-to-first wrap-around joint.
+fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Vec3 {
+    let dt01 = (p1 - p0).length().sqrt().max(1e-3);
+    let dt12 = (p2 - p1).length().sqrt().max(1e-3);
+    let dt23 = (p3 - p2).length().sqrt().max(1e-3);
+
+    let t0 = 0.0_f32;
+    let t1 = t0 + dt01;
+    let t2 = t1 + dt12;
+    let t3 = t2 + dt23;
+    let t = t1 + u * (t2 - t1);
+
+    let a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
+    let a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
+    let a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
+
+    let b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
+    let b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
+
+    b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1))
 }
 
 /// One control node of a circuit: position, surface and road width.
@@ -461,11 +478,22 @@ const SHOULDER: f32 = 8.0;
 #[derive(Clone, Copy, Debug)]
 pub struct GroundSample {
     pub height: f32,
-    /// Unit surface normal.
+    /// Unit surface normal (macro terrain slope + road/curb micro-profile).
     pub normal: Vec3,
     /// Height gradient as (dh/dx, dh/dz).
     pub slope: Vec2,
     pub surface: SurfaceType,
+    /// Local friction multiplier (1.0 on clean road, slightly lower on painted curbs
+    /// and off-road verges/snowbanks).
+    pub grip_mul: f32,
+    /// Rolling resistance multiplier (1.0 on road, higher on curbs/grass/deep snowbanks
+    /// so dropping two wheels off-road produces authentic asymmetric yaw drag).
+    pub rolling_drag_mul: f32,
+    /// Loose-surface depth in `[0, 1]` controlling gravel/snow sideways plowing drag
+    /// and bulldozing resistance (`0.0` dry tarmac, `~0.55` gravel, `~0.85` off-road).
+    pub loose_depth: f32,
+    /// True when this contact patch is riding the painted apex rumble curb.
+    pub on_curb: bool,
 }
 
 /// A point on the lap, plus where a queried world position sits relative to it.
@@ -731,19 +759,21 @@ impl Track {
             _ => TerrainArchetype::RollingValley,
         };
 
-        for _attempt in 0..160 {
+        for _attempt in 0..320 {
             let n = 16usize;
-            let base_r = rng.range(138.0, 188.0);
+            let base_r = rng.range(142.0, 192.0);
             let aspect_x = rng.range(0.84, 1.24);
             let aspect_z = rng.range(0.84, 1.24);
             let cw = if rng.unit() < 0.5 { 1.0_f32 } else { -1.0_f32 };
 
             // Smooth C-infinity periodic Fourier radius harmonics (never hard-clamped,
             // so the loop closure across theta = 2*pi -> 0 has zero corner kinks!).
-            let a2 = rng.range(12.0, 38.0);
-            let a3 = rng.range(8.0, 30.0);
-            let a4 = rng.range(4.0, 18.0);
-            let a5 = rng.range(0.0, 9.0);
+            // High-order harmonics (a4, a5) are gently bounded so corners stay wide
+            // and flowing (R >= 32 m everywhere) instead of jagged pinched hairpins.
+            let a2 = rng.range(12.0, 36.0);
+            let a3 = rng.range(8.0, 26.0);
+            let a4 = rng.range(2.0, 13.0);
+            let a5 = rng.range(0.0, 5.5);
             let p2 = rng.range(0.0, TAU);
             let p3 = rng.range(0.0, TAU);
             let p4 = rng.range(0.0, TAU);
@@ -899,11 +929,11 @@ impl Track {
     }
 
     /// Checks that a procedurally generated loop has safe clearance, plausible
-    /// length, smooth minimum turn radius EVERYWHERE (including across the
-    /// end-to-start wrap-around seam), drivable hill grades, and turns through
+    /// length, smooth minimum turn radius (`>= 32 m`) EVERYWHERE (including across
+    /// the end-to-start wrap-around seam), drivable hill grades, and turns through
     /// one clean revolution.
     fn validate_generated(&self) -> bool {
-        const MIN_TURN_RADIUS: f32 = 24.0;
+        const MIN_TURN_RADIUS: f32 = 32.0;
         const MAX_CURVATURE: f32 = 1.0 / MIN_TURN_RADIUS;
 
         let count = self.nodes.len();
@@ -1200,19 +1230,153 @@ impl Track {
         self.query(x, z).1
     }
 
-    /// Samples elevation, slope and surface at a point. The normal comes from
-    /// central differences, which is what lets the car lean into banking, lose
-    /// grip over a crest and settle correctly on a slope.
+    /// Deterministic tyre-enveloped road micro-profile: beveled ribbed apex curbs
+    /// matching `render.rs` (`curb_w = 1.25 m`), plus surface-specific roughness
+    /// (subtle tarmac undulation, gravel washboard, snow ruts, rough off-road verges).
+    #[inline]
+    fn micro_profile_height(
+        x: f32,
+        z: f32,
+        dist: f32,
+        half_w: f32,
+        surface: SurfaceType,
+    ) -> f32 {
+        // 1. Physical apex rumble curb (`dist` in `[half_w, half_w + 1.25]`),
+        //    tyre-enveloped to ~7.5 cm effective height + 1.4 cm periodic rumble ribs.
+        let mut curb_y = 0.0_f32;
+        let curb_w = 1.25_f32;
+        if dist > half_w && dist < half_w + curb_w {
+            let u = (dist - half_w) / curb_w; // 0..1 across curb
+            let env = if u < 0.22 {
+                let t = u / 0.22;
+                t * t * (3.0 - 2.0 * t)
+            } else if u > 0.78 {
+                let t = (1.0 - u) / 0.22;
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                1.0
+            };
+            // Sawtooth/ribbed rumble strips (~1.6 m spacing)
+            let rib = 0.5 + 0.5 * ((x * 2.7 + z * 2.9).sin() * (x * 1.9 - z * 2.1).cos());
+            curb_y = env * (0.062 + 0.018 * rib);
+        }
+
+        // 2. Surface micro-roughness (cm-scale; works the dampers without moving macro mesh)
+        let off_road = dist > half_w + curb_w;
+        let rough = if off_road {
+            let a = (x * 0.85 + z * 0.72).sin() * (x * 0.41 - z * 0.93).cos();
+            let b = (x * 2.1 - z * 1.85).sin() * 0.45;
+            (a + b) * 0.032
+        } else {
+            match surface {
+                SurfaceType::Asphalt => {
+                    // Subtle tarmac undulation (±4 mm)
+                    ((x * 0.37 + z * 0.43).sin() * (x * 0.19 - z * 0.29).cos()) * 0.004
+                }
+                SurfaceType::Gravel => {
+                    // Rally gravel washboard corrugations & stones (±2.2 cm)
+                    let w1 = (x * 1.45 + z * 1.32).sin() * (x * 0.68 - z * 0.91).cos();
+                    let w2 = (x * 3.1 - z * 2.8).sin() * 0.42;
+                    (w1 + w2) * 0.017
+                }
+                SurfaceType::SnowIce => {
+                    // Packed snowy ruts & frost heave (±1.2 cm)
+                    let w1 = (x * 0.78 - z * 0.84).sin() * (x * 0.45 + z * 0.52).cos();
+                    let w2 = (x * 1.95 + z * 1.75).sin() * 0.35;
+                    (w1 + w2) * 0.010
+                }
+            }
+        };
+
+        curb_y + rough
+    }
+
+    /// Detailed elevation + road-interaction query for physics (`sample_ground`).
+    #[inline]
+    fn query_physics_point(&self, x: f32, z: f32) -> (f32, SurfaceType, f32, f32, f32, bool) {
+        let (dist, best_y, track_w, road_surface) = self.nearest_road_xz(x, z);
+        let half_w = track_w * 0.5;
+        let curb_w = 1.25_f32;
+
+        let (macro_h, surface) = if dist <= half_w {
+            (best_y, road_surface)
+        } else if dist <= half_w + SHOULDER {
+            let factor = (dist - half_w) / SHOULDER;
+            let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
+            let t_y = self.topology.natural_terrain_height(x, z, dist);
+            let h = best_y * (1.0 - blend) + t_y * blend;
+            let surf = if dist > half_w + 3.5 {
+                SurfaceType::Gravel
+            } else {
+                road_surface
+            };
+            (h, surf)
+        } else {
+            let h = self.topology.natural_terrain_height(x, z, dist);
+            let surf = if h >= self.topology.snow_line_y - 3.0 {
+                SurfaceType::SnowIce
+            } else {
+                SurfaceType::Gravel
+            };
+            (h, surf)
+        };
+
+        let micro = Self::micro_profile_height(x, z, dist, half_w, surface);
+        let on_curb = dist > half_w - 0.08 && dist < half_w + curb_w;
+
+        let (grip_mul, rolling_drag_mul, loose_depth) = if dist <= half_w {
+            let loose = match surface {
+                SurfaceType::Asphalt => 0.0,
+                SurfaceType::Gravel => 0.55,
+                SurfaceType::SnowIce => 0.42,
+            };
+            (1.0, 1.0, loose)
+        } else if on_curb {
+            // Painted concrete apex rumble curbs: slightly lower peak grip, mild bump drag
+            (0.89, 1.25, 0.08)
+        } else {
+            // Soft off-road grass/dirt verge or deep alpine snowbank
+            let depth_t = ((dist - (half_w + curb_w)) / 4.0).clamp(0.0, 1.0);
+            if surface == SurfaceType::SnowIce {
+                (
+                    1.0 - 0.24 * depth_t,
+                    1.0 + 2.2 * depth_t,
+                    0.50 + 0.40 * depth_t,
+                )
+            } else {
+                (
+                    1.0 - 0.18 * depth_t,
+                    1.0 + 1.4 * depth_t,
+                    0.55 + 0.30 * depth_t,
+                )
+            }
+        };
+
+        (macro_h + micro, surface, grip_mul, rolling_drag_mul, loose_depth, on_curb)
+    }
+
+    /// Samples elevation, slope, surface, curbs, micro-roughness, and soft-ground
+    /// properties at a contact patch. The normal comes from central differences,
+    /// letting the car feel banking, crests, rumble curbs, and gravel washboard.
     pub fn sample_ground(&self, x: f32, z: f32) -> GroundSample {
-        const D: f32 = 0.6;
-        let (height, surface) = self.query(x, z);
-        let dhdx = (self.query(x + D, z).0 - self.query(x - D, z).0) / (2.0 * D);
-        let dhdz = (self.query(x, z + D).0 - self.query(x, z - D).0) / (2.0 * D);
+        const D: f32 = 0.45;
+        let (height, surface, grip_mul, rolling_drag_mul, loose_depth, on_curb) =
+            self.query_physics_point(x, z);
+        let hx_p = self.query_physics_point(x + D, z).0;
+        let hx_m = self.query_physics_point(x - D, z).0;
+        let hz_p = self.query_physics_point(x, z + D).0;
+        let hz_m = self.query_physics_point(x, z - D).0;
+        let dhdx = (hx_p - hx_m) / (2.0 * D);
+        let dhdz = (hz_p - hz_m) / (2.0 * D);
         GroundSample {
             height,
             normal: Vec3::new(-dhdx, 1.0, -dhdz).normalize(),
             slope: Vec2::new(dhdx, dhdz),
             surface,
+            grip_mul,
+            rolling_drag_mul,
+            loose_depth,
+            on_curb,
         }
     }
 }
@@ -1629,6 +1793,32 @@ lap length   : {:.1} m over {count} nodes", track.length());
 
     #[test]
     fn procedural_tracks_respect_min_radius_everywhere_including_seam() {
+        // First verify the Classic default track itself has no pinched hairpin
+        // anywhere, including across the end-to-start wrap-around seam!
+        let classic = Track::default();
+        let c_cnt = classic.nodes.len();
+        for i in 0..c_cnt {
+            let k = classic.curvature[i].abs();
+            let r = if k > 1e-6 { 1.0 / k } else { f32::MAX };
+            assert!(
+                r >= 28.0,
+                "Classic node {i}/{c_cnt} tighter than 28m radius: R={r:.2}m"
+            );
+        }
+        for step in [1usize, 4usize] {
+            for offset in [c_cnt - step, c_cnt - 1, 0, 1, step] {
+                let i = offset % c_cnt;
+                let a = classic.nodes[(i + c_cnt - step) % c_cnt].pos;
+                let b = classic.nodes[i].pos;
+                let c = classic.nodes[(i + step) % c_cnt].pos;
+                let r = Track::circumradius_xz(a, b, c);
+                assert!(
+                    r >= 28.0,
+                    "Classic seam step={step} idx={i}/{c_cnt} circumradius too tight: R={r:.2}m"
+                );
+            }
+        }
+
         for seed in 1..=25u64 {
             let track = Track::generate(seed);
             let count = track.nodes.len();
@@ -1636,8 +1826,8 @@ lap length   : {:.1} m over {count} nodes", track.length());
                 let k = track.curvature[i].abs();
                 let r = if k > 1e-6 { 1.0 / k } else { f32::MAX };
                 assert!(
-                    r >= 23.9,
-                    "seed {seed} node {i}/{count} tighter than 24m radius: R={r:.2}m"
+                    r >= 31.9,
+                    "seed {seed} node {i}/{count} tighter than 32m radius: R={r:.2}m"
                 );
             }
             // Explicitly verify 3-point circumradius across the end-to-start wrap-around seam
@@ -1649,7 +1839,7 @@ lap length   : {:.1} m over {count} nodes", track.length());
                     let c = track.nodes[(i + step) % count].pos;
                     let r = Track::circumradius_xz(a, b, c);
                     assert!(
-                        r >= 22.8,
+                        r >= 30.4,
                         "seed {seed} seam step={step} idx={i}/{count} circumradius too tight: R={r:.2}m"
                     );
                 }

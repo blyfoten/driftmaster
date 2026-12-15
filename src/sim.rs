@@ -134,8 +134,10 @@ pub fn wheel_visual_system(
             wheel.local_mount.y - (wheel.rest_length - wheel.compression),
             wheel.local_mount.z,
         );
-        w_transform.rotation =
-            Quat::from_rotation_y(wheel.steer) * Quat::from_rotation_x(wheel.angular_rotation);
+        let camber_z = if wheel.is_left { -wheel.camber } else { wheel.camber };
+        w_transform.rotation = Quat::from_rotation_y(wheel.steer)
+            * Quat::from_rotation_z(camber_z)
+            * Quat::from_rotation_x(wheel.angular_rotation);
     }
 }
 
@@ -185,7 +187,7 @@ pub fn surface_plume_system(
         return;
     }
 
-    for &wi in &[2usize, 3usize] {
+    for wi in 0..4usize {
         let w = &car.wheels[wi];
         if !w.grounded {
             continue;
@@ -199,10 +201,17 @@ pub fn surface_plume_system(
         let surf = circuit.surface(world_pos.x, world_pos.z);
 
         let slip_intensity = w.slip_angle.abs() * 2.2 + w.slip_ratio.abs() * 1.6;
+        let is_rear = !w.is_front;
         let emit = match surf {
-            SurfaceType::Asphalt => slip_intensity > 0.42 || car.handbrake,
-            SurfaceType::Gravel => speed > 7.0 || slip_intensity > 0.25,
-            SurfaceType::SnowIce => speed > 6.5 || slip_intensity > 0.20,
+            SurfaceType::Asphalt => {
+                slip_intensity > (if is_rear { 0.42 } else { 0.58 }) || (is_rear && car.handbrake)
+            }
+            SurfaceType::Gravel => {
+                (is_rear && speed > 7.0) || slip_intensity > (if is_rear { 0.24 } else { 0.34 })
+            }
+            SurfaceType::SnowIce => {
+                (is_rear && speed > 6.5) || slip_intensity > (if is_rear { 0.20 } else { 0.30 })
+            }
         };
         if !emit {
             continue;

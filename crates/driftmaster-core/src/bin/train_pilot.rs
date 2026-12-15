@@ -24,19 +24,27 @@ use driftmaster_core::camera::{
 use driftmaster_core::env::{DriftEnv, Ended, Rng, CONTROL_DT};
 use driftmaster_core::physics::SurfaceType;
 use driftmaster_core::policy::{
-    build_sensor_obs, is_snow, raw_to_action, simulate_camera_perception, NeuralPolicy, ACT_DIM,
-    H1_DIM, H2_DIM, OBS_DIM,
+    build_sensor_obs, is_snow, mirror_sensor_obs, raw_to_action, simulate_camera_perception,
+    NeuralPolicy, ACT_DIM, H1_DIM, H2_DIM, OBS_DIM,
 };
 use driftmaster_core::track::Track;
-use driftmaster_core::vision::{perceive_road, RoadPerception, VisualInertialEstimator};
+use driftmaster_core::vision::{
+    perceive_road, RoadPerception, TemporalRoadTracker, VisualInertialEstimator,
+};
 use driftmaster_core::vision_net::RoadVisionNet;
 
-const GAMMA: f32 = 0.992;
+const GAMMA: f32 = 0.994;
 const GAE_LAMBDA: f32 = 0.95;
 const CLIP_EPS: f32 = 0.20;
-const ENT_COEF: f32 = 0.0015;
+const ENT_COEF: f32 = 0.0020;
 const MAX_GRAD_NORM: f32 = 0.5;
-const NUM_WORKERS: usize = 4;
+
+fn default_num_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 64)
+}
 
 // ---------------------------------------------------------------------------
 // Value Network (Critic): 40 -> 48 (tanh) -> 32 (tanh) -> 1
@@ -205,10 +213,16 @@ struct Transition {
     ret: f32,
 }
 
-fn spawn_curriculum_episode(env: &mut DriftEnv, tracks: &[Track], rng: &mut Rng, max_steps: u32) {
-    // 16% Classic circuit + 84% diverse procedural circuits so Classic's tight
+fn spawn_curriculum_episode(
+    env: &mut DriftEnv,
+    tracks: &[Track],
+    rng: &mut Rng,
+    max_steps: u32,
+    use_real_camera: bool,
+) {
+    // 26% Classic circuit + 74% diverse procedural circuits so Classic's tight
     // Turn 4 hairpin gets solid representation alongside unseen procedural geometry.
-    let ti = if rng.unit() < 0.16 {
+    let ti = if rng.unit() < 0.36 {
         0
     } else {
         (rng.unit() * tracks.len() as f32) as usize % tracks.len()
@@ -217,41 +231,57 @@ fn spawn_curriculum_episode(env: &mut DriftEnv, tracks: &[Track], rng: &mut Rng,
     env.set_max_steps(max_steps);
 
     // Curriculum focus (NO vehicle ESP — pure training distribution!):
-    // - 24% approaching a Snow/Ice transition at speed (40..65 m ahead)
-    // - 18% already on Snow/Ice (learning ice throttle modulation from 4-wheel spin)
-    // - 32% approaching a sharp corner/hairpin (25..50 m ahead)
-    // - 26% uniform random anywhere on the track
+    // - 20% approaching a Snow/Ice transition at speed (55..85 m ahead -> early braking!)
+    // - 15% already on Snow/Ice corners at speed (learning smooth early braking on mu=0.34)
+    // - 45% high-speed approach to the sharpest hairpin on this track (both right at the
+    //       24..52 m braking marker at race pace AND 75..105 m run-up)
+    // - 20% uniform random anywhere on the track
     let focus = rng.unit();
     let len = env.track.length();
-    let s = if focus < 0.24 {
+    let mut high_speed_hairpin = false;
+    let s = if focus < 0.20 {
         let mut chosen = rng.range(0.0, len);
-        for _ in 0..36 {
+        for _ in 0..40 {
             let cand = rng.range(0.0, len);
             let here_s = env.track.at_s(cand).surface;
-            let ahead_s = env.track.at_s(cand + 45.0).surface;
+            let ahead_s = env.track.at_s(cand + 62.0).surface;
             if !is_snow(here_s) && is_snow(ahead_s) {
                 chosen = cand;
                 break;
             }
         }
         chosen
-    } else if focus < 0.42 {
+    } else if focus < 0.35 {
         let mut chosen = rng.range(0.0, len);
-        for _ in 0..28 {
+        let mut best_k = -1.0_f32;
+        for _ in 0..40 {
             let cand = rng.range(0.0, len);
             if is_snow(env.track.at_s(cand).surface) {
-                chosen = cand;
-                break;
+                let k = env.track.at_s(cand + 38.0).curvature.abs();
+                if k > best_k {
+                    best_k = k;
+                    chosen = cand;
+                }
             }
         }
+        high_speed_hairpin = true;
         chosen
-    } else if focus < 0.74 {
+    } else if focus < 0.80 {
         let mut chosen = rng.range(0.0, len);
-        for _ in 0..32 {
+        let mut best_k = 0.0_f32;
+        let close_entry = focus < 0.62;
+        let look = if close_entry {
+            high_speed_hairpin = true;
+            rng.range(24.0, 50.0)
+        } else {
+            rng.range(72.0, 108.0)
+        };
+        for _ in 0..48 {
             let cand = rng.range(0.0, len);
-            if env.track.at_s(cand + 34.0).curvature.abs() > 0.025 {
+            let k = env.track.at_s(cand + look).curvature.abs();
+            if k > best_k {
+                best_k = k;
                 chosen = cand;
-                break;
             }
         }
         chosen
@@ -260,14 +290,36 @@ fn spawn_curriculum_episode(env: &mut DriftEnv, tracks: &[Track], rng: &mut Rng,
     };
 
     let surf = env.track.at_s(s).surface;
-    let max_spawn_v = match surf {
-        SurfaceType::Asphalt => 30.0,
-        SurfaceType::Gravel => 24.0,
-        SurfaceType::SnowIce => 18.0,
+    let (min_spawn_v, max_spawn_v) = if use_real_camera && high_speed_hairpin {
+        match surf {
+            SurfaceType::Asphalt => (24.0, 33.0),
+            SurfaceType::Gravel => (18.0, 26.0),
+            SurfaceType::SnowIce => (15.0, 22.0),
+        }
+    } else if use_real_camera {
+        match surf {
+            SurfaceType::Asphalt => (12.0, 27.0),
+            SurfaceType::Gravel => (11.0, 22.0),
+            SurfaceType::SnowIce => (10.0, 19.0),
+        }
+    } else {
+        match surf {
+            SurfaceType::Asphalt => (6.0, 36.0),
+            SurfaceType::Gravel => (6.0, 27.0),
+            SurfaceType::SnowIce => (6.0, 21.0),
+        }
     };
-    let lat_frac = rng.range(-0.30, 0.30);
-    let head_err = rng.range(-0.28, 0.28);
-    let speed = rng.range(4.0, max_spawn_v);
+    let lat_frac = if use_real_camera {
+        rng.range(-0.24, 0.24)
+    } else {
+        rng.range(-0.40, 0.40)
+    };
+    let head_err = if use_real_camera {
+        rng.range(-0.14, 0.14)
+    } else {
+        rng.range(-0.26, 0.26)
+    };
+    let speed = rng.range(min_spawn_v, max_spawn_v);
     env.reset_at(s, lat_frac, head_err, speed);
 }
 
@@ -287,12 +339,13 @@ fn collect_worker_rollout(
     let cam_cfg = CameraConfig::default();
 
     let mut vio = VisualInertialEstimator::new();
+    let mut temporal = TemporalRoadTracker::new();
     let mut last_road = RoadPerception::default();
     let mut prev_center_px: Option<f32> = None;
     let mut prev_action = driftmaster_core::env::Action::default();
 
-    let ep_max_steps = if use_real_camera { 750 } else { 950 };
-    spawn_curriculum_episode(&mut env, tracks, &mut rng, ep_max_steps);
+    let ep_max_steps = if use_real_camera { 380 } else { 950 };
+    spawn_curriculum_episode(&mut env, tracks, &mut rng, ep_max_steps, use_real_camera);
 
     let mut buf = Vec::with_capacity(steps_per_worker);
     let mut ep_ret_sum = 0.0_f32;
@@ -310,19 +363,20 @@ fn collect_worker_rollout(
             } else {
                 render_hood_camera(&env.track, &env.transform, &cam_cfg)
             };
-            let road = if let Some(vnet) = vision_net {
+            let raw_road = if let Some(vnet) = vision_net {
                 vnet.predict(&frame, vio.g_up_body)
             } else {
                 perceive_road(&frame, vio.g_up_body, prev_center_px)
             };
-            if road.valid {
-                if let Some(first) = road.samples.first() {
+            if raw_road.valid {
+                let fused = temporal.fuse(&raw_road, vio.vel_body, imu.gyro_body, CONTROL_DT);
+                if let Some(first) = fused.samples.first() {
                     let f = frame.config.focal_px();
                     let u_est =
                         0.5 * frame.config.width as f32 - f * (first.x / first.z.max(2.0));
                     prev_center_px = Some(u_est.clamp(12.0, (frame.config.width - 12) as f32));
                 }
-                last_road = road;
+                last_road = fused;
             } else {
                 prev_center_px = None;
             }
@@ -349,30 +403,34 @@ fn collect_worker_rollout(
 
         let step = env.step(action);
 
-        // Well-scaled RL reward shaping (ZERO ESP / ZERO vehicle torque caps /
+        // Pure-racing RL reward shaping (ZERO ESP / ZERO vehicle torque caps /
         // ZERO slip-angle bonus):
-        // - Centreline progress (weighted higher on Snow/Ice so the driver keeps brisk pace)
-        // - Wheelspin efficiency shaping during training: teaches the neural policy to feel
-        //   wheelspin on ice/gravel via its 4 CAN-bus wheel-speed inputs and modulate throttle
-        // - Bounded off-track penalty, lane margin, smoothness, and crash penalty.
-        let surf_prog_w = match step.info.surface {
-            SurfaceType::SnowIce => 1.45,
-            SurfaceType::Gravel => 1.15,
-            SurfaceType::Asphalt => 1.00,
-        };
+        // - UNIFORM pure progress across Asphalt, Gravel & Snow/Ice so high-grip
+        //   Asphalt naturally pushes 100-140 km/h, Gravel rewards fast 4WD sliding,
+        //   and Snow/Ice rewards early braking & clean precision!
+        // - ZERO lateral penalty inside 65% of road half-width (~12 m free racing
+        //   corridor for true apex-cutting lines!) with a progressive safety cushion
+        //   from 65%..100% so camera noise never pushes the tires over the edge!
         let half_w = env
             .track
             .locate(env.transform.translation.x, env.transform.translation.z)
             .width
             * 0.5;
         let lat_ratio = (step.info.lateral.abs() / half_w.max(6.0)).clamp(0.0, 2.0);
-        let edge_soft = 0.015 * lat_ratio * lat_ratio;
+        let curb_excess = (lat_ratio - 0.64).max(0.0);
+        let edge_soft = (if use_real_camera { 0.35 } else { 0.22 }) * curb_excess * curb_excess;
 
-        // Excess 4-wheel spin above chassis speed (teaches smooth throttle modulation on ice!)
+        // Excess 4-wheel spin above chassis speed: gentle on Gravel/Asphalt so real
+        // 4WD power-drifting is unrestricted, firmer on Snow/Ice for smooth modulation.
         let ws_now = sample_vehicle_sensors(&env.car).wheel_speeds_mps();
         let mean_ws = 0.25 * (ws_now[0] + ws_now[1] + ws_now[2] + ws_now[3]);
-        let excess_spin = ((mean_ws - step.info.speed) - 3.0).max(0.0).min(12.0);
-        let spin_pen = 0.010 * excess_spin * excess_spin;
+        let excess_spin = ((mean_ws - step.info.speed) - 3.5).max(0.0).min(12.0);
+        let spin_w = if step.info.surface == SurfaceType::SnowIce {
+            0.011
+        } else {
+            0.002
+        };
+        let spin_pen = spin_w * excess_spin * excess_spin;
 
         let ds = action.steer - prev_action.steer;
         let dt_p = action.throttle - prev_action.throttle;
@@ -382,13 +440,18 @@ fn collect_worker_rollout(
 
         let reverse_pen = if env.car.powertrain.gear < 0 { 0.25 } else { 0.0 };
         let failed = step.ended.map_or(false, |e| e.is_failure());
-        let crash_pen = if failed { 110.0 } else { 0.0 };
+        let crash_pen = if failed {
+            if use_real_camera { 450.0 } else { 360.0 }
+        } else {
+            0.0
+        };
 
-        let reward = 0.16 * surf_prog_w * step.info.progress
-            - 0.25 * step.info.off_track.min(8.0)
+        let prog_w = if use_real_camera { 0.09 } else { 0.14 };
+        let reward = prog_w * step.info.progress
+            - 0.35 * step.info.off_track.min(8.0)
             - edge_soft
             - spin_pen
-            - 0.012 * jerk
+            - 0.008 * jerk
             - reverse_pen
             - crash_pen;
 
@@ -414,9 +477,10 @@ fn collect_worker_rollout(
             if failed {
                 crash_count += 1;
             }
-            let ep_max_steps = if use_real_camera { 750 } else { 950 };
-    spawn_curriculum_episode(&mut env, tracks, &mut rng, ep_max_steps);
+            let ep_max_steps = if use_real_camera { 380 } else { 950 };
+            spawn_curriculum_episode(&mut env, tracks, &mut rng, ep_max_steps, use_real_camera);
             vio.reset();
+            temporal.reset();
             last_road = RoadPerception::default();
             prev_center_px = None;
             prev_action = driftmaster_core::env::Action::default();
@@ -475,28 +539,7 @@ fn mirror_transition(
     policy: &NeuralPolicy,
     log_std: &[f32; ACT_DIM],
 ) -> Transition {
-    let mut o = tr.obs;
-    // IMU: negate Ax (0), Gy (4), Gz (5)
-    o[0] = -o[0];
-    o[4] = -o[4];
-    o[5] = -o[5];
-    // Wheel speeds [6..10]: swap FL(6)<->FR(7), RL(8)<->RR(9)
-    o.swap(6, 7);
-    o.swap(8, 9);
-    // Wheel slips [10..14]: swap FL(10)<->FR(11), RL(12)<->RR(13)
-    o.swap(10, 11);
-    o.swap(12, 13);
-    // Steering angle (14)
-    o[14] = -o[14];
-    // VIO: vel_x (21), body_slip (22)
-    o[21] = -o[21];
-    o[22] = -o[22];
-    // Camera road geometry: road_center_x (25), road_heading (26), lookahead_x (27..33), near_k (33), peak_k (34)
-    o[25] = -o[25];
-    o[26] = -o[26];
-    for idx in 27..35 {
-        o[idx] = -o[idx];
-    }
+    let o = mirror_sensor_obs(&tr.obs);
 
     let mut act = tr.raw_act;
     act[0] = -act[0]; // mirror steering command
@@ -513,41 +556,45 @@ fn mirror_transition(
 }
 
 /// Fast supervised Behavior Cloning warm-start from the baseline pure-pursuit
-/// reference driver (`PursuitDriver`, which has ZERO ESP/torque caps and
-/// understeers on snow) strictly onto the 40 onboard sensor features, so PPO
-/// starts on the road instead of spending 1M steps learning not to hit walls.
+/// reference driver (`PursuitDriver`, which has ZERO ESP/torque caps) strictly
+/// onto the 48 onboard sensor features, so PPO starts on the road before pure
+/// RL overrides centerline habits with apex-cutting racing lines.
 fn warm_start_bc(
     policy: &mut NeuralPolicy,
     vision_net: Option<&RoadVisionNet>,
     train_tracks: &[Track],
+    num_workers: usize,
     rng: &mut Rng,
 ) {
     let cam_cfg = CameraConfig::default();
+    let bc_workers = num_workers.min(16);
+    let eps_per_worker = (96 / bc_workers).max(6);
     let samples: Vec<([f32; OBS_DIM], [f32; ACT_DIM])> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..NUM_WORKERS)
+        let handles: Vec<_> = (0..bc_workers)
             .map(|w| {
                 let trk = train_tracks;
                 let vnet = vision_net;
                 let seed = 77_000 + w as u64 * 991;
                 s.spawn(move || {
                     let mut wrng = Rng::new(seed);
-                    let mut data = Vec::with_capacity(14_000);
+                    let mut data = Vec::with_capacity(eps_per_worker * 420);
                     let mut env = DriftEnv::new(trk[0].clone(), seed);
                     let mut vio = VisualInertialEstimator::new();
+                    let mut temporal = TemporalRoadTracker::new();
 
-                    // Collect 28 short episodes per worker (mix of real RoadVisionNet & synthetic horizon)
-                    for ep in 0..28usize {
+                    for ep in 0..eps_per_worker {
                         let ti = (ep + w * 3) % trk.len();
                         let use_cam = ep % 2 == 0;
                         let driver = PursuitDriver::new(&trk[ti]);
                         env.track = trk[ti].clone();
                         env.set_max_steps(360);
                         let s_start = wrng.range(0.0, env.track.length());
-                        let lat = wrng.range(-0.28, 0.28);
+                        let lat = wrng.range(-0.35, 0.35);
                         let head = wrng.range(-0.25, 0.25);
-                        let spd = wrng.range(4.0, 22.0);
+                        let spd = wrng.range(5.0, 24.0);
                         env.reset_at(s_start, lat, head, spd);
                         vio.reset();
+                        temporal.reset();
                         let mut last_road = RoadPerception::default();
                         let mut prev_center_px: Option<f32> = None;
 
@@ -556,13 +603,19 @@ fn warm_start_bc(
                             let veh = sample_vehicle_sensors(&env.car);
                             if use_cam {
                                 let frame = render_hood_camera(&env.track, &env.transform, &cam_cfg);
-                                let road = if let Some(vn) = vnet {
+                                let raw_road = if let Some(vn) = vnet {
                                     vn.predict(&frame, vio.g_up_body)
                                 } else {
                                     perceive_road(&frame, vio.g_up_body, prev_center_px)
                                 };
-                                if road.valid {
-                                    if let Some(first) = road.samples.first() {
+                                if raw_road.valid {
+                                    let fused = temporal.fuse(
+                                        &raw_road,
+                                        vio.vel_body,
+                                        imu.gyro_body,
+                                        CONTROL_DT,
+                                    );
+                                    if let Some(first) = fused.samples.first() {
                                         let f = frame.config.focal_px();
                                         let u_est = 0.5 * frame.config.width as f32
                                             - f * (first.x / first.z.max(2.0));
@@ -570,7 +623,7 @@ fn warm_start_bc(
                                             u_est.clamp(12.0, (frame.config.width - 12) as f32),
                                         );
                                     }
-                                    last_road = road;
+                                    last_road = fused;
                                 } else {
                                     prev_center_px = None;
                                 }
@@ -593,23 +646,7 @@ fn warm_start_bc(
 
                             if last_road.valid {
                                 data.push((obs, tgt));
-                                // Also push exact L/R mirror sample
-                                let mut mo = obs;
-                                mo[0] = -mo[0];
-                                mo[4] = -mo[4];
-                                mo[5] = -mo[5];
-                                mo.swap(6, 7);
-                                mo.swap(8, 9);
-                                mo.swap(10, 11);
-                                mo.swap(12, 13);
-                                mo[14] = -mo[14];
-                                mo[21] = -mo[21];
-                                mo[22] = -mo[22];
-                                mo[25] = -mo[25];
-                                mo[26] = -mo[26];
-                                for idx in 27..35 {
-                                    mo[idx] = -mo[idx];
-                                }
+                                let mo = mirror_sensor_obs(&obs);
                                 data.push((mo, [-tgt[0], tgt[1], tgt[2]]));
                             }
 
@@ -642,7 +679,7 @@ fn warm_start_bc(
     let off_w3 = off_b2 + H2_DIM;
     let off_b3 = off_w3 + ACT_DIM * H2_DIM;
 
-    for epoch in 0..22 {
+    for epoch in 0..14 {
         for i in (1..n).rev() {
             let j = (rng.unit() * (i + 1) as f32) as usize % (i + 1);
             indices.swap(i, j);
@@ -711,6 +748,7 @@ fn ppo_update(
     batch: &mut [Transition],
     epochs: usize,
     minibatch_size: usize,
+    num_workers: usize,
     lr: f32,
     rng: &mut Rng,
 ) {
@@ -739,6 +777,7 @@ fn ppo_update(
     let mut actor_grads = vec![0.0_f32; n_actor_p];
     let mut critic_grads = vec![0.0_f32; n_critic_p];
     let mut indices: Vec<usize> = (0..n).collect();
+    let ppo_threads = num_workers.clamp(1, 24);
 
     for _ in 0..epochs {
         // Fisher-Yates shuffle
@@ -752,115 +791,139 @@ fn ppo_update(
             actor_grads.fill(0.0);
             critic_grads.fill(0.0);
 
-            for &idx in chunk {
-                let tr = &batch[idx];
+            // Parallelize minibatch gradient accumulation across CPU cores so all
+            // workers stay saturated instead of bottlenecking on 1 thread!
+            let sub_sz = (chunk.len() + ppo_threads - 1) / ppo_threads;
+            let partials: Vec<(Vec<f32>, Vec<f32>)> = std::thread::scope(|s| {
+                let batch_ref: &[Transition] = batch;
+                let pol_ref: &NeuralPolicy = policy;
+                let crt_ref: &ValueNet = critic;
+                let ls_val = *log_std;
+                let handles: Vec<_> = chunk
+                    .chunks(sub_sz.max(1))
+                    .map(|sub| {
+                        s.spawn(move || {
+                            let mut ag = vec![0.0_f32; n_actor_p];
+                            let mut cg = vec![0.0_f32; n_critic_p];
+                            let log_std_offset = NeuralPolicy::num_params();
+                            let off_w1 = 0;
+                            let off_b1 = H1_DIM * OBS_DIM;
+                            let off_w2 = off_b1 + H1_DIM;
+                            let off_b2 = off_w2 + H2_DIM * H1_DIM;
+                            let off_w3 = off_b2 + H2_DIM;
+                            let off_b3 = off_w3 + ACT_DIM * H2_DIM;
+                            let coff_w1 = 0;
+                            let coff_b1 = H1_DIM * OBS_DIM;
+                            let coff_w2 = coff_b1 + H1_DIM;
+                            let coff_b2 = coff_w2 + H2_DIM * H1_DIM;
+                            let coff_w3 = coff_b2 + H2_DIM;
+                            let coff_b3 = coff_w3 + H2_DIM;
 
-                // --- Actor forward + PPO clipped gradient ---
-                let (h1, h2, mean) = policy.forward_full(&tr.obs);
-                let new_lp = gaussian_log_prob(&tr.raw_act, &mean, log_std);
-                let ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0).exp();
-                let adv = tr.adv;
+                            for &idx in sub {
+                                let tr = &batch_ref[idx];
 
-                let surr1 = ratio * adv;
-                let clipped_ratio = ratio.clamp(1.0 - CLIP_EPS, 1.0 + CLIP_EPS);
-                let surr2 = clipped_ratio * adv;
+                                // --- Actor forward + PPO clipped gradient ---
+                                let (h1, h2, mean) = pol_ref.forward_full(&tr.obs);
+                                let new_lp = gaussian_log_prob(&tr.raw_act, &mean, &ls_val);
+                                let ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0).exp();
+                                let adv = tr.adv;
 
-                // Derivative of (-min(surr1, surr2)) w.r.t. new_lp
-                let use_unclipped = surr1 <= surr2;
-                let d_loss_dlp = if use_unclipped { -ratio * adv / mb } else { 0.0 };
+                                let surr1 = ratio * adv;
+                                let clipped_ratio = ratio.clamp(1.0 - CLIP_EPS, 1.0 + CLIP_EPS);
+                                let surr2 = clipped_ratio * adv;
 
-                let mut d_mean = [0.0_f32; ACT_DIM];
-                let log_std_offset = NeuralPolicy::num_params();
-                for a in 0..ACT_DIM {
-                    let std = log_std[a].exp();
-                    let inv_var = 1.0 / (std * std);
-                    let diff = tr.raw_act[a] - mean[a];
-                    d_mean[a] = d_loss_dlp * (diff * inv_var);
-                    let dlp_dls = (diff * diff) * inv_var - 1.0;
-                    // Subtract entropy bonus gradient (-ENT_COEF * d(log_std)/d(log_std))
-                    actor_grads[log_std_offset + a] += d_loss_dlp * dlp_dls - ENT_COEF / mb;
+                                let use_unclipped = surr1 <= surr2;
+                                let d_loss_dlp = if use_unclipped { -ratio * adv / mb } else { 0.0 };
+
+                                let mut d_mean = [0.0_f32; ACT_DIM];
+                                for a in 0..ACT_DIM {
+                                    let std = ls_val[a].exp();
+                                    let inv_var = 1.0 / (std * std);
+                                    let diff = tr.raw_act[a] - mean[a];
+                                    d_mean[a] = d_loss_dlp * (diff * inv_var);
+                                    let dlp_dls = (diff * diff) * inv_var - 1.0;
+                                    ag[log_std_offset + a] +=
+                                        d_loss_dlp * dlp_dls - ENT_COEF / mb;
+                                }
+
+                                let mut d_h2 = [0.0_f32; H2_DIM];
+                                for i in 0..ACT_DIM {
+                                    let dm = d_mean[i];
+                                    ag[off_b3 + i] += dm;
+                                    let row_w = &pol_ref.w3[i];
+                                    let row_g = off_w3 + i * H2_DIM;
+                                    for j in 0..H2_DIM {
+                                        ag[row_g + j] += dm * h2[j];
+                                        d_h2[j] += dm * row_w[j];
+                                    }
+                                }
+
+                                let mut d_h1 = [0.0_f32; H1_DIM];
+                                for i in 0..H2_DIM {
+                                    let dz = d_h2[i] * (1.0 - h2[i] * h2[i]);
+                                    ag[off_b2 + i] += dz;
+                                    let row_w = &pol_ref.w2[i];
+                                    let row_g = off_w2 + i * H1_DIM;
+                                    for j in 0..H1_DIM {
+                                        ag[row_g + j] += dz * h1[j];
+                                        d_h1[j] += dz * row_w[j];
+                                    }
+                                }
+
+                                for i in 0..H1_DIM {
+                                    let dz = d_h1[i] * (1.0 - h1[i] * h1[i]);
+                                    ag[off_b1 + i] += dz;
+                                    let row_g = off_w1 + i * OBS_DIM;
+                                    for j in 0..OBS_DIM {
+                                        ag[row_g + j] += dz * tr.obs[j];
+                                    }
+                                }
+
+                                // --- Critic forward + MSE gradient ---
+                                let (ch1, ch2, val) = crt_ref.forward_full(&tr.obs);
+                                let dv = (val - tr.ret) / mb;
+
+                                cg[coff_b3] += dv;
+                                let mut cd_h2 = [0.0_f32; H2_DIM];
+                                for j in 0..H2_DIM {
+                                    cg[coff_w3 + j] += dv * ch2[j];
+                                    cd_h2[j] = dv * crt_ref.w3[j];
+                                }
+
+                                let mut cd_h1 = [0.0_f32; H1_DIM];
+                                for i in 0..H2_DIM {
+                                    let dz = cd_h2[i] * (1.0 - ch2[i] * ch2[i]);
+                                    cg[coff_b2 + i] += dz;
+                                    let row_w = &crt_ref.w2[i];
+                                    let row_g = coff_w2 + i * H1_DIM;
+                                    for j in 0..H1_DIM {
+                                        cg[row_g + j] += dz * ch1[j];
+                                        cd_h1[j] += dz * row_w[j];
+                                    }
+                                }
+
+                                for i in 0..H1_DIM {
+                                    let dz = cd_h1[i] * (1.0 - ch1[i] * ch1[i]);
+                                    cg[coff_b1 + i] += dz;
+                                    let row_g = coff_w1 + i * OBS_DIM;
+                                    for j in 0..OBS_DIM {
+                                        cg[row_g + j] += dz * tr.obs[j];
+                                    }
+                                }
+                            }
+                            (ag, cg)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            for (ag, cg) in partials {
+                for k in 0..n_actor_p {
+                    actor_grads[k] += ag[k];
                 }
-
-                // Backprop through Actor Layer 3 (H2 -> ACT)
-                let off_w1 = 0;
-                let off_b1 = H1_DIM * OBS_DIM;
-                let off_w2 = off_b1 + H1_DIM;
-                let off_b2 = off_w2 + H2_DIM * H1_DIM;
-                let off_w3 = off_b2 + H2_DIM;
-                let off_b3 = off_w3 + ACT_DIM * H2_DIM;
-
-                let mut d_h2 = [0.0_f32; H2_DIM];
-                for i in 0..ACT_DIM {
-                    let dm = d_mean[i];
-                    actor_grads[off_b3 + i] += dm;
-                    let row_w = &policy.w3[i];
-                    let row_g = off_w3 + i * H2_DIM;
-                    for j in 0..H2_DIM {
-                        actor_grads[row_g + j] += dm * h2[j];
-                        d_h2[j] += dm * row_w[j];
-                    }
-                }
-
-                // Backprop through Actor Layer 2 (H1 -> H2, tanh)
-                let mut d_h1 = [0.0_f32; H1_DIM];
-                for i in 0..H2_DIM {
-                    let dz = d_h2[i] * (1.0 - h2[i] * h2[i]);
-                    actor_grads[off_b2 + i] += dz;
-                    let row_w = &policy.w2[i];
-                    let row_g = off_w2 + i * H1_DIM;
-                    for j in 0..H1_DIM {
-                        actor_grads[row_g + j] += dz * h1[j];
-                        d_h1[j] += dz * row_w[j];
-                    }
-                }
-
-                // Backprop through Actor Layer 1 (OBS -> H1, tanh)
-                for i in 0..H1_DIM {
-                    let dz = d_h1[i] * (1.0 - h1[i] * h1[i]);
-                    actor_grads[off_b1 + i] += dz;
-                    let row_g = off_w1 + i * OBS_DIM;
-                    for j in 0..OBS_DIM {
-                        actor_grads[row_g + j] += dz * tr.obs[j];
-                    }
-                }
-
-                // --- Critic forward + MSE gradient ---
-                let (ch1, ch2, val) = critic.forward_full(&tr.obs);
-                let dv = (val - tr.ret) / mb;
-
-                let coff_w1 = 0;
-                let coff_b1 = H1_DIM * OBS_DIM;
-                let coff_w2 = coff_b1 + H1_DIM;
-                let coff_b2 = coff_w2 + H2_DIM * H1_DIM;
-                let coff_w3 = coff_b2 + H2_DIM;
-                let coff_b3 = coff_w3 + H2_DIM;
-
-                critic_grads[coff_b3] += dv;
-                let mut cd_h2 = [0.0_f32; H2_DIM];
-                for j in 0..H2_DIM {
-                    critic_grads[coff_w3 + j] += dv * ch2[j];
-                    cd_h2[j] = dv * critic.w3[j];
-                }
-
-                let mut cd_h1 = [0.0_f32; H1_DIM];
-                for i in 0..H2_DIM {
-                    let dz = cd_h2[i] * (1.0 - ch2[i] * ch2[i]);
-                    critic_grads[coff_b2 + i] += dz;
-                    let row_w = &critic.w2[i];
-                    let row_g = coff_w2 + i * H1_DIM;
-                    for j in 0..H1_DIM {
-                        critic_grads[row_g + j] += dz * ch1[j];
-                        cd_h1[j] += dz * row_w[j];
-                    }
-                }
-
-                for i in 0..H1_DIM {
-                    let dz = cd_h1[i] * (1.0 - ch1[i] * ch1[i]);
-                    critic_grads[coff_b1 + i] += dz;
-                    let row_g = coff_w1 + i * OBS_DIM;
-                    for j in 0..OBS_DIM {
-                        critic_grads[row_g + j] += dz * tr.obs[j];
-                    }
+                for k in 0..n_critic_p {
+                    critic_grads[k] += cg[k];
                 }
             }
 
@@ -940,6 +1003,7 @@ fn evaluate_real_camera(
                     env.set_max_steps(u32::MAX);
                     env.reset_at(0.0, 0.0, 0.0, 6.0);
                     let mut vio = VisualInertialEstimator::new();
+                    let mut temporal = TemporalRoadTracker::new();
                     let mut last_road = RoadPerception::default();
                     let mut prev_center_px: Option<f32> = None;
                     let mut max_slip = 0.0_f32;
@@ -950,20 +1014,22 @@ fn evaluate_real_camera(
                         let frame = render_hood_camera(&env.track, &env.transform, &cfg);
                         let imu = sample_imu(&env.car, &env.transform);
                         let veh = sample_vehicle_sensors(&env.car);
-                        let road = if let Some(vn) = vnet {
+                        let raw_road = if let Some(vn) = vnet {
                             vn.predict(&frame, vio.g_up_body)
                         } else {
                             perceive_road(&frame, vio.g_up_body, prev_center_px)
                         };
-                        if road.valid {
-                            if let Some(first) = road.samples.first() {
+                        if raw_road.valid {
+                            let fused =
+                                temporal.fuse(&raw_road, vio.vel_body, imu.gyro_body, CONTROL_DT);
+                            if let Some(first) = fused.samples.first() {
                                 let f = frame.config.focal_px();
                                 let u_est = 0.5 * frame.config.width as f32
                                     - f * (first.x / first.z.max(2.0));
                                 prev_center_px =
                                     Some(u_est.clamp(12.0, (frame.config.width - 12) as f32));
                             }
-                            last_road = road;
+                            last_road = fused;
                         } else {
                             prev_center_px = None;
                         }
@@ -1042,10 +1108,10 @@ fn export_weights_rust(policy: &NeuralPolicy, path: &Path) {
     let weights = policy.to_vec();
     let mut s = String::with_capacity(weights.len() * 14 + 512);
     s.push_str(
-        "//! RL-trained weights for [`crate::policy::NeuralPolicy`] (40 -> 48 -> 32 -> 3).\n\
+        "//! RL-trained weights for [`crate::policy::NeuralPolicy`] (48 -> 96 -> 64 -> 3).\n\
          //!\n\
-         //! Trained purely with PPO on onboard sensors (Camera + 6-DOF IMU + CAN-bus\n\
-         //! wheel speeds / torque / steering / pedals) — ZERO ESP or ice torque capping.\n\
+         //! Trained purely with PPO on onboard sensors (RoadVisionNet v2 + 6-DOF IMU +\n\
+         //! CAN-bus wheel speeds / torque / steering / pedals) — ZERO ESP or ice torque capping.\n\
          //! Regenerate via: `cargo run --release -p driftmaster-core --bin train_pilot`\n\n\
          use crate::policy::NeuralPolicy;\n\n\
          pub fn load_trained_policy() -> NeuralPolicy {\n\
@@ -1059,7 +1125,7 @@ fn export_weights_rust(policy: &NeuralPolicy, path: &Path) {
     for chunk in weights.chunks(8) {
         s.push_str("    ");
         for &w in chunk {
-            s.push_str(&format!("{w:.6}, "));
+            s.push_str(&format!("{w:?}, "));
         }
         s.push('\n');
     }
@@ -1069,30 +1135,218 @@ fn export_weights_rust(policy: &NeuralPolicy, path: &Path) {
 
 fn main() {
     let t0 = Instant::now();
-    let resume = std::env::args().any(|a| a == "--resume");
-    let stage2_only = std::env::args().any(|a| a == "--stage2-only");
+    let args: Vec<String> = std::env::args().collect();
+    let resume = args.iter().any(|a| a == "--resume");
+    let stage2_only = args.iter().any(|a| a == "--stage2-only");
+    let mut num_workers = default_num_workers();
+    let mut s1_override: Option<usize> = None;
+    let mut s2_override: Option<usize> = None;
+    let mut out_override: Option<String> = None;
+    let mut ai = 1;
+    while ai < args.len() {
+        match args[ai].as_str() {
+            "--workers" if ai + 1 < args.len() => {
+                ai += 1;
+                num_workers = args[ai].parse().unwrap_or(num_workers).clamp(1, 64);
+            }
+            "--s1-iters" if ai + 1 < args.len() => {
+                ai += 1;
+                s1_override = args[ai].parse().ok();
+            }
+            "--s2-iters" if ai + 1 < args.len() => {
+                ai += 1;
+                s2_override = args[ai].parse().ok();
+            }
+            "--out" if ai + 1 < args.len() => {
+                ai += 1;
+                out_override = Some(args[ai].clone());
+            }
+            _ => {}
+        }
+        ai += 1;
+    }
+
     let vision_net = RoadVisionNet::try_load_trained();
     println!(
-        "Vision backbone for Stage 2 & eval: {}",
+        "Vision backbone for Stage 2 & eval: {} | Policy: {}->{}->{}->{} ({} params) | Workers: {}",
         if vision_net.is_some() {
-            "RoadVisionNet CNN (trained)"
+            "RoadVisionNet v2 CNN (trained)"
         } else {
             "perceive_road (fallback)"
-        }
+        },
+        OBS_DIM,
+        H1_DIM,
+        H2_DIM,
+        ACT_DIM,
+        NeuralPolicy::num_params(),
+        num_workers
     );
-    let mut rng = Rng::new(if resume { 2026_12_10 } else { 2026_12_09 });
+    if let Some(pos) = args.iter().position(|a| a == "--soup") {
+        let parse_weights = |p: &str| -> Vec<f32> {
+            let txt = fs::read_to_string(p).expect("failed to read weights file");
+            let start = txt.find("= [").expect("no = [") + 2;
+            let end = txt.rfind(']').expect("no ]");
+            txt[start + 1..end]
+                .split(',')
+                .filter_map(|tok| tok.trim().parse::<f32>().ok())
+                .collect()
+        };
+        let fa = &args[pos + 1];
+        let fb = &args[pos + 2];
+        let wa = parse_weights(fa);
+        let wb = parse_weights(fb);
+        assert_eq!(wa.len(), NeuralPolicy::num_params());
+        assert_eq!(wb.len(), NeuralPolicy::num_params());
+        let mut eval_tracks = Vec::new();
+        eval_tracks.push(("Classic".to_string(), Track::default()));
+        for seed in [1u64, 2, 3, 5, 7, 12] {
+            eval_tracks.push((format!("Unseen#{seed}"), Track::generate(seed)));
+        }
+        let out_path = out_override
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("src/trained_weights.rs"));
+        let mut best_s = f32::NEG_INFINITY;
+        let mut best_p = NeuralPolicy::from_slice(&wa);
+        for k in 0..=10usize {
+            let alpha = k as f32 / 10.0;
+            let w: Vec<f32> = wa
+                .iter()
+                .zip(wb.iter())
+                .map(|(&a, &b)| a * (1.0 - alpha) + b * alpha)
+                .collect();
+            let pol = NeuralPolicy::from_slice(&w);
+            let ev = evaluate_real_camera(&pol, vision_net.as_ref(), &eval_tracks);
+            let classic_lap = ev.summary.contains("Classic   : LAP");
+            let classic_drift = ev.summary.lines().any(|line| {
+                line.contains("Classic   : LAP")
+                    && line
+                        .split("slip=")
+                        .nth(1)
+                        .and_then(|s| s.split("deg").next())
+                        .and_then(|s| s.trim().parse::<f32>().ok())
+                        .is_some_and(|slip| slip > 10.2)
+            });
+            let unseen5 = ["Unseen#1", "Unseen#2", "Unseen#3", "Unseen#5", "Unseen#7"]
+                .iter()
+                .filter(|tag| {
+                    ev.summary
+                        .lines()
+                        .any(|line| line.trim_start().starts_with(*tag) && line.contains(": LAP"))
+                })
+                .count();
+            let score = ev.completed as f32 * 14.0
+                + if classic_lap { 20.0 } else { 0.0 }
+                + if classic_drift { 16.0 } else { 0.0 }
+                + if unseen5 >= 4 { 20.0 } else { 0.0 }
+                + ev.total_dist_frac * 5.0
+                + ev.mean_speed_mps * 1.15;
+            println!(
+                "=== SOUP alpha={alpha:.1}: {}/{} laps (unseen5={unseen5}/5, {:.1} m/s, score={score:.2}) ===\n{}",
+                ev.completed,
+                eval_tracks.len(),
+                ev.mean_speed_mps,
+                ev.summary
+            );
+            if score > best_s {
+                best_s = score;
+                best_p = pol;
+            }
+        }
+        export_weights_rust(&best_p, &out_path);
+        println!("Saved best soup policy (score={best_s:.2}) to {}", out_path.display());
+        return;
+    }
 
-    // Training track pool: Classic + 20 procedural tracks (seeds 10..=29).
-    // Held-out evaluation tracks: Classic + UNSEEN procedural seeds [1, 2, 3, 5, 7]!
-    let mut train_tracks = Vec::with_capacity(21);
+    if args.iter().any(|a| a == "--diag") {
+        let pol = NeuralPolicy::trained();
+        let cfg = CameraConfig::default();
+        for (name, track) in [("Classic", Track::default()), ("Unseen#2", Track::generate(2))] {
+            let lap_len = track.length();
+            let mut env = DriftEnv::new(track, 0);
+            env.set_max_steps(u32::MAX);
+            env.reset_at(0.0, 0.0, 0.0, 6.0);
+            let mut vio = VisualInertialEstimator::new();
+            let mut temporal = TemporalRoadTracker::new();
+            let mut last_road = RoadPerception::default();
+            let mut prev_center_px = None;
+            let mut ring: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let mut surf_v = [0.0_f32; 3];
+            let mut surf_n = [0u32; 3];
+            let mut surf_max_v = [0.0_f32; 3];
+            let mut surf_max_slip = [0.0_f32; 3];
+            loop {
+                let frame = render_hood_camera(&env.track, &env.transform, &cfg);
+                let imu = sample_imu(&env.car, &env.transform);
+                let veh = sample_vehicle_sensors(&env.car);
+                let raw_road = vision_net
+                    .as_ref()
+                    .map(|vn| vn.predict(&frame, vio.g_up_body))
+                    .unwrap_or_else(|| perceive_road(&frame, vio.g_up_body, prev_center_px));
+                if raw_road.valid {
+                    let fused = temporal.fuse(&raw_road, vio.vel_body, imu.gyro_body, CONTROL_DT);
+                    last_road = fused;
+                    prev_center_px = None;
+                }
+                vio.update(&frame, &imu, &last_road, CONTROL_DT);
+                vio.fuse_wheel_odometry(&veh, CONTROL_DT);
+                let obs = build_sensor_obs(&last_road, &imu, &veh, &vio);
+                let act = pol.act(&obs);
+                let step = env.step(act);
+                let si = match step.info.surface {
+                    SurfaceType::Asphalt => 0,
+                    SurfaceType::Gravel => 1,
+                    SurfaceType::SnowIce => 2,
+                };
+                surf_v[si] += step.info.speed;
+                surf_n[si] += 1;
+                surf_max_v[si] = surf_max_v[si].max(step.info.speed);
+                surf_max_slip[si] = surf_max_slip[si].max(step.info.body_slip_deg.abs());
+                let (_, gt_road) = driftmaster_core::vision_net::ground_truth_road_target(&env.track, &env.transform, &cfg);
+                let tp = env.track.locate(env.transform.translation.x, env.transform.translation.z);
+                if (name == "Classic" && step.info.elapsed >= 39.0)
+                    || (name == "Unseen#2" && step.info.elapsed >= 29.0)
+                {
+                    if ((step.info.elapsed * 50.0).round() as u32) % 5 == 0 {
+                        ring.push_back(format!(
+                            "  t={:5.2}s s={:5.1}m({:4.1}%) v={:4.1} lat={:+5.2} k={:+.3} {:?} gt=({:+5.1},{:+5.1}) raw=({:+5.1},{:+5.1}) fus=({:+5.1},{:+5.1}) act=(s={:+.2} t={:.2} b={:.2})",
+                            step.info.elapsed, step.info.total_progress, 100.0 * step.info.total_progress / lap_len,
+                            step.info.speed, step.info.lateral, tp.curvature, step.info.surface,
+                            gt_road.samples.get(3).map_or(0.0, |s| s.x), gt_road.samples.get(6).map_or(0.0, |s| s.x),
+                            raw_road.samples.get(3).map_or(0.0, |s| s.x), raw_road.samples.get(6).map_or(0.0, |s| s.x),
+                            last_road.samples.get(3).map_or(0.0, |s| s.x), last_road.samples.get(6).map_or(0.0, |s| s.x),
+                            act.steer, act.throttle, act.brake
+                        ));
+                    }
+                }
+                if ring.len() > 35 { ring.pop_front(); }
+                if step.ended.is_some() || step.info.total_progress >= lap_len || step.info.elapsed >= 120.0 {
+                    println!("=== DIAG {name}: ended={:?} dist={:.1}/{:.1}m ===", step.ended, step.info.total_progress, lap_len);
+                    for (idx, lbl) in [(0, "Asphalt"), (1, "Gravel "), (2, "SnowIce")] {
+                        let avg = if surf_n[idx] > 0 { surf_v[idx] / surf_n[idx] as f32 } else { 0.0 };
+                        println!("  {lbl}: avg={avg:4.1} m/s ({:5.1} km/h), max={:4.1} m/s ({:5.1} km/h), max_slip={:4.1} deg",
+                            avg * 3.6, surf_max_v[idx], surf_max_v[idx] * 3.6, surf_max_slip[idx]);
+                    }
+                    for line in ring { println!("{line}"); }
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    let mut rng = Rng::new(if resume { 2026_12_13 } else { 2026_12_14 });
+
+    // Training track pool: Classic + 48 mountain/valley procedural tracks (seeds 15..=62).
+    // Held-out evaluation tracks: Classic + UNSEEN procedural seeds [1, 2, 3, 5, 7, 12]!
+    let mut train_tracks = Vec::with_capacity(49);
     train_tracks.push(Track::default());
-    for seed in 10u64..=29 {
+    for seed in 15u64..=62 {
         train_tracks.push(Track::generate(seed));
     }
 
     let mut eval_tracks = Vec::new();
     eval_tracks.push(("Classic".to_string(), Track::default()));
-    for seed in [1u64, 2, 3, 5, 7] {
+    for seed in [1u64, 2, 3, 5, 7, 12] {
         eval_tracks.push((format!("Unseen#{seed}"), Track::generate(seed)));
     }
 
@@ -1102,37 +1356,74 @@ fn main() {
         NeuralPolicy::random_init(&mut rng)
     };
     let mut log_std = if resume {
-        [-1.30_f32, -1.25, -1.25]
+        [-1.30_f32, -1.20, -1.25]
     } else {
-        [-0.95_f32, -0.95, -1.10]
+        [-0.95_f32, -0.90, -1.10]
     };
     let mut critic = ValueNet::random_init(&mut rng);
     let mut actor_opt = Adam::new(NeuralPolicy::num_params() + ACT_DIM);
     let mut critic_opt = Adam::new(ValueNet::num_params());
 
-    let out_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/trained_weights.rs");
+    let out_path = out_override
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("src/trained_weights.rs"));
 
     if !resume {
         // -------------------------------------------------------------------
-        // Phase 0: Fast BC Warm-Start from PursuitDriver (NO ESP, NO Ice Cap!)
+        // Phase 0: Brief BC Warm-Start on 48 Onboard Sensors (Training Tracks Only)
         // -------------------------------------------------------------------
-        println!("=== Phase 0: BC Warm-Start on 40 Onboard Sensors (Training Tracks Only) ===");
-        warm_start_bc(&mut policy, vision_net.as_ref(), &train_tracks, &mut rng);
+        println!("=== Phase 0: BC Warm-Start on {OBS_DIM} Onboard Sensors (Training Tracks Only) ===");
+        warm_start_bc(
+            &mut policy,
+            vision_net.as_ref(),
+            &train_tracks,
+            num_workers,
+            &mut rng,
+        );
     } else {
         println!("=== Resuming PPO from existing trained_weights.rs ===");
     }
+    let eval_score = |ev: &EvalStats| -> f32 {
+        let classic_lap = ev.summary.contains("Classic   : LAP");
+        let classic_drift = ev.summary.lines().any(|line| {
+            if !line.contains("Classic   : LAP") {
+                return false;
+            }
+            line.split("slip=")
+                .nth(1)
+                .and_then(|s| s.split("deg").next())
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .is_some_and(|slip| slip > 10.2)
+        });
+        let unseen5 = ["Unseen#1", "Unseen#2", "Unseen#3", "Unseen#5", "Unseen#7"]
+            .iter()
+            .filter(|tag| {
+                ev.summary
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(*tag) && line.contains(": LAP"))
+            })
+            .count();
+        let classic_bonus = if classic_lap { 20.0 } else { 0.0 }
+            + if classic_drift { 16.0 } else { 0.0 };
+        let unseen5_bonus = if unseen5 >= 4 { 20.0 } else { 0.0 };
+        ev.completed as f32 * 14.0
+            + classic_bonus
+            + unseen5_bonus
+            + ev.total_dist_frac * 5.0
+            + ev.mean_speed_mps * 1.15
+    };
+
     let (mut best_policy, mut best_score) = {
         let ev = evaluate_real_camera(&policy, vision_net.as_ref(), &eval_tracks);
-        let classic_bonus = if ev.summary.contains("Classic   : LAP") { 4.0 } else { 0.0 };
-        let score =
-            ev.completed as f32 * 10.0 + classic_bonus + ev.total_dist_frac * 5.0 + ev.mean_speed_mps * 0.1;
+        let score = eval_score(&ev);
         println!(
-            "  -> Initial Real-Camera Eval: {}/{} laps ({:.1}% dist, {:.1} m/s, {:.1} deg max slip)\n{}",
+            "  -> Initial Real-Camera Eval: {}/{} laps ({:.1}% dist, {:.1} m/s, {:.1} deg max slip, score={:.2})\n{}",
             ev.completed,
             eval_tracks.len(),
             ev.total_dist_frac * 100.0,
             ev.mean_speed_mps,
             ev.mean_max_slip_deg,
+            score,
             ev.summary
         );
         (policy.clone(), score)
@@ -1141,30 +1432,31 @@ fn main() {
     // -----------------------------------------------------------------------
     // Stage 1: High-Throughput Multi-Track PPO (Camera-Horizon + IMU + CAN)
     // -----------------------------------------------------------------------
-    let stage1_iters = if stage2_only {
+    let stage1_iters = s1_override.unwrap_or(if stage2_only {
         0usize
     } else if resume {
-        90usize
+        110usize
     } else {
-        200usize
-    };
-    let stage1_steps_per_worker = 2048usize; // 8,192 steps/iter (+ mirror -> 16,384 samples)
+        280usize
+    });
+    let stage1_steps_per_worker = if num_workers >= 16 { 1024usize } else { 2048usize };
+    let mb_size = if num_workers >= 16 { 2048usize } else { 512usize };
     if stage1_iters > 0 {
         println!(
             "\n=== Stage 1: Pure-RL PPO ({} iters x {} steps = {:.2}M steps + L/R symmetry, {} workers) ===",
             stage1_iters,
-            stage1_steps_per_worker * NUM_WORKERS,
-            (stage1_iters * stage1_steps_per_worker * NUM_WORKERS) as f64 / 1e6,
-            NUM_WORKERS
+            stage1_steps_per_worker * num_workers,
+            (stage1_iters * stage1_steps_per_worker * num_workers) as f64 / 1e6,
+            num_workers
         );
     }
 
     for iter in 1..=stage1_iters {
         let frac = (iter - 1) as f32 / stage1_iters as f32;
-        let lr = if resume { 1.2e-4 } else { 1.8e-4 } * (1.0 - 0.72 * frac);
+        let lr = if resume { 2.4e-5 } else { 2.4e-4 } * (1.0 - 0.65 * frac);
 
         let worker_results: Vec<_> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..NUM_WORKERS)
+            let handles: Vec<_> = (0..num_workers)
                 .map(|w| {
                     let pol = policy.clone();
                     let crt = critic.clone();
@@ -1188,7 +1480,7 @@ fn main() {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        let mut batch = Vec::with_capacity(stage1_steps_per_worker * NUM_WORKERS * 2);
+        let mut batch = Vec::with_capacity(stage1_steps_per_worker * num_workers * 2);
         let mut ret_sum = 0.0;
         let mut eps = 0u32;
         let mut crashes = 0u32;
@@ -1210,7 +1502,8 @@ fn main() {
             &mut critic_opt,
             &mut batch,
             4,
-            512,
+            mb_size,
+            num_workers,
             lr,
             &mut rng,
         );
@@ -1225,7 +1518,7 @@ fn main() {
                 "[S1 {:3}/{stage1_iters}] t={:5.1}s ret={:+6.1} eps={:3} crash={:4.1}% std=({:.2},{:.2},{:.2})",
                 iter,
                 t0.elapsed().as_secs_f32(),
-                ret_sum / NUM_WORKERS as f32,
+                ret_sum / num_workers as f32,
                 eps,
                 crash_pct,
                 log_std[0].exp(),
@@ -1233,16 +1526,17 @@ fn main() {
                 log_std[2].exp()
             );
 
-            if iter % 25 == 0 || iter == stage1_iters {
+            if iter % 15 == 0 || iter == stage1_iters {
                 let ev = evaluate_real_camera(&policy, vision_net.as_ref(), &eval_tracks);
-                let score = ev.completed as f32 * 12.0 + ev.total_dist_frac * 6.0 + ev.mean_speed_mps * 0.05;
+                let score = eval_score(&ev);
                 println!(
-                    "  -> Real-Camera Eval: {}/{} laps ({:.1}% dist, {:.1} m/s, {:.1} deg max slip)\n{}",
+                    "  -> Real-Camera Eval: {}/{} laps ({:.1}% dist, {:.1} m/s, {:.1} deg max slip, score={:.2})\n{}",
                     ev.completed,
                     eval_tracks.len(),
                     ev.total_dist_frac * 100.0,
                     ev.mean_speed_mps,
                     ev.mean_max_slip_deg,
+                    score,
                     ev.summary
                 );
                 if score > best_score {
@@ -1254,16 +1548,27 @@ fn main() {
         }
     }
 
-    // If resuming directly into Stage 2, warm up the randomly-initialized critic on
-    // the resumed actor for 25 fast Stage 1 iters (actor frozen!) so GAE advantages
-    // are accurate from Step 1 of Stage 2 instead of destabilizing the trained actor.
-    if stage2_only && resume {
-        println!("\n=== Critic Warmup (25 fast Stage 1 iters, actor frozen) ===");
+    // Always warm up the critic onto whichever actor enters Stage 2 (plus reset actor
+    // Adam momentum) so Stage 2 real-camera PPO starts with clean GAE advantages!
+    let loaded_best_for_s2 = stage2_only || best_score > 60.0;
+    if loaded_best_for_s2 {
+        policy = best_policy.clone();
+    }
+    if stage2_only {
+        // Calm exploration for adapting braking & apex lines to new physics
+        log_std = [-1.50, -1.00, -1.30];
+    } else {
+        for s in &mut log_std {
+            *s = (*s).min(-1.55);
+        }
+    }
+    if loaded_best_for_s2 {
+        println!("\n=== Critic Warmup for Stage 2 (5 real-camera iters, actor frozen) ===");
         let frozen_actor = policy.clone();
         let frozen_std = log_std;
-        for w_iter in 1..=25usize {
+        for w_iter in 1..=5usize {
             let worker_results: Vec<_> = std::thread::scope(|s| {
-                let handles: Vec<_> = (0..NUM_WORKERS)
+                let handles: Vec<_> = (0..num_workers)
                     .map(|w| {
                         let pol = frozen_actor.clone();
                         let crt = critic.clone();
@@ -1271,13 +1576,13 @@ fn main() {
                         let vnet = vision_net.as_ref();
                         let seed = 400_000 + (w_iter as u64) * 1009 + (w as u64) * 97;
                         s.spawn(move || {
-                            collect_worker_rollout(&pol, frozen_std, &crt, vnet, trk, 1024, false, seed)
+                            collect_worker_rollout(&pol, frozen_std, &crt, vnet, trk, 512, true, seed)
                         })
                     })
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            let mut batch = Vec::with_capacity(1024 * NUM_WORKERS * 2);
+            let mut batch = Vec::with_capacity(512 * num_workers * 2);
             for (b, _, _, _) in worker_results {
                 for tr in &b {
                     batch.push(*tr);
@@ -1294,11 +1599,11 @@ fn main() {
                 &mut critic_opt,
                 &mut batch,
                 3,
-                512,
+                mb_size,
+                num_workers,
                 3.0e-4,
                 &mut rng,
             );
-            // Reset actor optimizer momentum after critic warmup
             actor_opt = Adam::new(NeuralPolicy::num_params() + ACT_DIM);
         }
         println!("  Critic warmup done in {:.1}s", t0.elapsed().as_secs_f32());
@@ -1307,25 +1612,21 @@ fn main() {
     // -----------------------------------------------------------------------
     // Stage 2: End-to-End Real Rendered Camera-Pixel PPO Fine-Tuning
     // -----------------------------------------------------------------------
-    let stage2_iters = if stage2_only { 16usize } else { 16usize };
-    let stage2_steps_per_worker = 1024usize; // 4,096 real-pixel steps/iter (+ mirror -> 8,192)
+    let stage2_iters = s2_override.unwrap_or(if num_workers >= 16 { 24usize } else { 18usize });
+    let stage2_steps_per_worker = if num_workers >= 16 { 768usize } else { 1024usize };
     println!(
-        "\n=== Stage 2: Real Camera-Pixel PPO Fine-Tuning ({} iters x {} steps + L/R symmetry) ===",
+        "\n=== Stage 2: Real Camera-Pixel PPO Fine-Tuning ({} iters x {} steps + L/R symmetry, {} workers) ===",
         stage2_iters,
-        stage2_steps_per_worker * NUM_WORKERS
+        stage2_steps_per_worker * num_workers,
+        num_workers
     );
-    // Start Stage 2 from best Stage 1 checkpoint
-    policy = best_policy.clone();
-    for s in &mut log_std {
-        *s = (*s).min(-1.50);
-    }
 
     for iter in 1..=stage2_iters {
-        let frac = (iter - 1) as f32 / stage2_iters as f32;
-        let lr = if stage2_only { 2.0e-5 } else { 5.5e-5 } * (1.0 - 0.55 * frac);
+        let frac = (iter - 1) as f32 / stage2_iters.max(1) as f32;
+        let lr = if stage2_only { 2.6e-5_f32 } else { 3.8e-5_f32 } * (1.0 - 0.50 * frac);
 
         let worker_results: Vec<_> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..NUM_WORKERS)
+            let handles: Vec<_> = (0..num_workers)
                 .map(|w| {
                     let pol = policy.clone();
                     let crt = critic.clone();
@@ -1349,7 +1650,7 @@ fn main() {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        let mut batch = Vec::with_capacity(stage2_steps_per_worker * NUM_WORKERS * 2);
+        let mut batch = Vec::with_capacity(stage2_steps_per_worker * num_workers * 2);
         let mut ret_sum = 0.0;
         let mut eps = 0u32;
         let mut crashes = 0u32;
@@ -1371,7 +1672,8 @@ fn main() {
             &mut critic_opt,
             &mut batch,
             4,
-            512,
+            mb_size,
+            num_workers,
             lr,
             &mut rng,
         );
@@ -1385,25 +1687,22 @@ fn main() {
             "[S2 {:2}/{stage2_iters}] t={:5.1}s ret={:+6.1} eps={:3} crash={:4.1}%",
             iter,
             t0.elapsed().as_secs_f32(),
-            ret_sum / NUM_WORKERS as f32,
+            ret_sum / num_workers as f32,
             eps,
             crash_pct
         );
 
-        if iter % 2 == 0 || iter == stage2_iters {
+        if (stage2_only && iter % 2 == 0) || iter % 4 == 0 || iter == stage2_iters {
             let ev = evaluate_real_camera(&policy, vision_net.as_ref(), &eval_tracks);
-            let classic_bonus = if ev.summary.contains("Classic   : LAP") { 4.0 } else { 0.0 };
-            let score = ev.completed as f32 * 10.0
-                + classic_bonus
-                + ev.total_dist_frac * 5.0
-                + ev.mean_speed_mps * 0.1;
+            let score = eval_score(&ev);
             println!(
-                "  -> Real-Camera Eval: {}/{} laps ({:.1}% dist, {:.1} m/s, {:.1} deg max slip)\n{}",
+                "  -> Real-Camera Eval: {}/{} laps ({:.1}% dist, {:.1} m/s, {:.1} deg max slip, score={:.2})\n{}",
                 ev.completed,
                 eval_tracks.len(),
                 ev.total_dist_frac * 100.0,
                 ev.mean_speed_mps,
                 ev.mean_max_slip_deg,
+                score,
                 ev.summary
             );
             if score > best_score {

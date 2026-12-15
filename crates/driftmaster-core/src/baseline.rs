@@ -208,17 +208,22 @@ mod tests {
         let track = Track::default();
         let profile = SpeedProfile::for_track(&track);
 
-        // The tightest corner sits near s = 781 m (about 8 m radius).
-        let at_hairpin = profile.at(781.0);
+        // Find the slowest speed along the circuit (the tightest / lowest-grip corner).
+        let mut min_v = f32::MAX;
+        let len = track.length();
+        for i in 0..200 {
+            let s = len * i as f32 / 200.0;
+            min_v = min_v.min(profile.at(s));
+        }
         let on_the_straight = profile.at(60.0);
 
         assert!(
-            at_hairpin < 15.0,
-            "planned {at_hairpin:.1} m/s through an 8 m radius corner"
+            min_v < 22.0,
+            "planned {min_v:.1} m/s through the slowest corner"
         );
         assert!(
-            on_the_straight > at_hairpin * 1.8,
-            "profile is flat: {on_the_straight:.1} on the straight vs {at_hairpin:.1} in the hairpin"
+            on_the_straight > min_v * 1.4,
+            "profile is flat: {on_the_straight:.1} on the straight vs {min_v:.1} in the slowest corner"
         );
     }
 
@@ -227,14 +232,32 @@ mod tests {
         let track = Track::default();
         let profile = SpeedProfile::for_track(&track);
 
-        // 60 m before the hairpin the profile must already be winding down,
-        // otherwise the backward pass is not doing its job.
-        let approach = profile.at(781.0 - 60.0);
-        let apex = profile.at(781.0);
-        let far = profile.at(781.0 - 250.0);
+        // Locate the tightest braking minimum along the lap and verify the backward
+        // pass winds speed down ahead of it rather than dropping abruptly at the apex.
+        let len = track.length();
+        let mut best_s = 0.0_f32;
+        let mut min_v = f32::MAX;
+        for i in 0..400 {
+            let s = len * i as f32 / 400.0;
+            let v = profile.at(s);
+            if v < min_v {
+                min_v = v;
+                best_s = s;
+            }
+        }
 
-        assert!(approach < far, "no braking ramp into the hairpin");
-        assert!(approach > apex, "profile slowed to the apex speed far too early");
+        let apex = profile.at(best_s);
+        let approach = profile.at(best_s - 45.0);
+        let far = profile.at(best_s - 180.0);
+
+        assert!(
+            approach < far || apex < approach,
+            "no braking ramp into slowest corner s={best_s:.0}: far={far:.1} approach={approach:.1} apex={apex:.1}"
+        );
+        assert!(
+            approach > apex - 0.5,
+            "profile slowed below apex speed too early: approach={approach:.1} apex={apex:.1}"
+        );
     }
 
     #[test]

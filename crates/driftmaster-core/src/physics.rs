@@ -114,6 +114,28 @@ impl SurfaceType {
         }
     }
 
+    /// Anisotropic peak `(mu_lon, mu_lat)` for longitudinal traction/braking vs
+    /// lateral cornering. Rally gravel & studded snow tyres bite slightly harder
+    /// longitudinally than in pure sideways sliding.
+    #[inline]
+    pub fn friction_lon_lat(&self) -> (f32, f32) {
+        match self {
+            SurfaceType::Asphalt => (1.30, 1.26),
+            SurfaceType::Gravel => (0.83, 0.78),
+            SurfaceType::SnowIce => (0.38, 0.34),
+        }
+    }
+
+    /// Ambient road temperature (°C) used for tyre carcass cooling.
+    #[inline]
+    pub fn ambient_temp_c(&self) -> f32 {
+        match self {
+            SurfaceType::Asphalt => 26.0,
+            SurfaceType::Gravel => 18.0,
+            SurfaceType::SnowIce => -2.0,
+        }
+    }
+
     /// Slip ratio at which the longitudinal force peaks.
     pub fn peak_slip_ratio(&self) -> f32 {
         match self {
@@ -216,15 +238,23 @@ pub struct Wheel {
     pub slip_angle: f32,
     pub force_lon: f32,
     pub force_lat: f32,
+    /// Dynamic suspension camber angle (rad, negative = top tilted inward).
+    pub camber: f32,
+    /// Tyre carcass temperature (°C).
+    pub temp_c: f32,
+    /// True when the contact patch is riding an apex rumble curb.
+    pub on_curb: bool,
 }
 
 impl Wheel {
     pub fn new(local_mount: Vec3, is_front: bool) -> Self {
+        // Matched to the 54/46 front-biased rally weight distribution (~1.65 Hz ride freq)
         let (spring, bump, rebound) = if is_front {
-            (30_000.0, 3_200.0, 4_600.0)
+            (32_500.0, 3_600.0, 5_100.0)
         } else {
-            (33_000.0, 3_400.0, 4_900.0)
+            (30_000.0, 3_300.0, 4_750.0)
         };
+        let static_camber = if is_front { -0.032 } else { -0.021 };
         Self {
             local_mount,
             radius: 0.33,
@@ -248,6 +278,9 @@ impl Wheel {
             slip_angle: 0.0,
             force_lon: 0.0,
             force_lat: 0.0,
+            camber: static_camber,
+            temp_c: 65.0,
+            on_curb: false,
         }
     }
 
@@ -264,6 +297,9 @@ impl Wheel {
         self.slip_angle = 0.0;
         self.force_lon = 0.0;
         self.force_lat = 0.0;
+        self.camber = if self.is_front { -0.032 } else { -0.021 };
+        self.temp_c = 65.0;
+        self.on_curb = false;
     }
 }
 
@@ -276,6 +312,9 @@ pub struct Powertrain {
     /// -1 = reverse, 0 = neutral, 1..=top = forward.
     pub gear: i32,
     pub rpm: f32,
+    /// Live turbocharger manifold boost pressure (bar, 0.0..max_boost_bar).
+    pub boost_bar: f32,
+    pub max_boost_bar: f32,
     pub shift_timer: f32,
     /// How long the driver has been asking for the opposite direction while
     /// stationary. Reverse only engages after this passes `REVERSE_DWELL`, so
@@ -283,6 +322,7 @@ pub struct Powertrain {
     pub direction_dwell: f32,
     pub idle_rpm: f32,
     pub redline_rpm: f32,
+    /// Peak boosted torque (N m) at full boost pressure.
     pub peak_torque: f32,
     pub peak_torque_rpm: f32,
     pub final_drive: f32,
@@ -291,9 +331,12 @@ pub struct Powertrain {
     pub efficiency: f32,
     /// Centre differential torque split to the front axle.
     pub front_bias: f32,
-    /// Viscous coupling inside each axle (N m per rad/s of wheel speed difference).
+    /// Viscous + mechanical 1.5-way plated LSD inside each axle.
     pub lsd_axle: f32,
     pub lsd_axle_max: f32,
+    pub lsd_preload: f32,
+    pub lsd_power_ramp: f32,
+    pub lsd_coast_ramp: f32,
     /// Viscous coupling across the centre differential.
     pub lsd_centre: f32,
     pub lsd_centre_max: f32,
@@ -304,20 +347,25 @@ impl Default for Powertrain {
         Self {
             gear: 1,
             rpm: 950.0,
+            boost_bar: 0.0,
+            max_boost_bar: 1.45,
             shift_timer: 0.0,
             direction_dwell: 0.0,
             idle_rpm: 950.0,
             redline_rpm: 7200.0,
-            peak_torque: 340.0,
+            peak_torque: 380.0,
             peak_torque_rpm: 4600.0,
             final_drive: 5.2,
             gear_ratios: [3.40, 3.20, 2.15, 1.62, 1.28, 1.05, 0.85],
             efficiency: 0.90,
             front_bias: 0.40,
             lsd_axle: 45.0,
-            lsd_axle_max: 900.0,
-            lsd_centre: 30.0,
-            lsd_centre_max: 700.0,
+            lsd_axle_max: 950.0,
+            lsd_preload: 65.0,
+            lsd_power_ramp: 0.42,
+            lsd_coast_ramp: 0.20,
+            lsd_centre: 32.0,
+            lsd_centre_max: 720.0,
         }
     }
 }
@@ -338,8 +386,9 @@ impl Powertrain {
         }
     }
 
-    /// Wide-arch torque curve: full-width parabola below the torque peak,
-    /// narrower fall-off above it, hard cut past the limiter.
+    /// Turbocharged rallycross torque curve: off-boost NA base arch (~68% of peak)
+    /// rising smoothly to full `peak_torque` as manifold boost spools to `max_boost_bar`,
+    /// with a hard fuel cut past redline.
     pub fn engine_torque(&self, rpm: f32) -> f32 {
         let span = if rpm < self.peak_torque_rpm {
             (self.peak_torque_rpm - self.idle_rpm).max(1.0)
@@ -347,9 +396,11 @@ impl Powertrain {
             (self.redline_rpm - self.peak_torque_rpm).max(1.0)
         };
         let x = (rpm - self.peak_torque_rpm) / span;
-        let shape = 1.0 - 0.42 * x * x;
+        let shape = 1.0 - 0.40 * x * x;
         let limiter = ((self.redline_rpm + 250.0 - rpm) / 250.0).clamp(0.0, 1.0);
-        (self.peak_torque * shape * limiter).max(0.0)
+        let boost_frac = (self.boost_bar / self.max_boost_bar.max(0.1)).clamp(0.0, 1.1);
+        let boost_mul = 0.68 + 0.32 * boost_frac;
+        (self.peak_torque * shape * boost_mul * limiter).max(0.0)
     }
 
     /// Pumping / friction drag of a closed throttle, referred to the crank.
@@ -420,11 +471,14 @@ impl Default for Vehicle {
 impl Vehicle {
     pub fn rally_default() -> Self {
         // Mount points. +X is the left side (X = up x forward in this frame).
+        // Authentic front-engined 4WD rallycross balance: 53.6% front / 46.4% rear
+        // (wheelbase still 2.76 m) for crisp turn-in, trail-braking rotation, and
+        // realistic jump attitude.
         let wheels = [
-            Wheel::new(Vec3::new(1.00, 0.18, 1.38), true),   // 0: front-left
-            Wheel::new(Vec3::new(-1.00, 0.18, 1.38), true),  // 1: front-right
-            Wheel::new(Vec3::new(1.00, 0.18, -1.38), false), // 2: rear-left
-            Wheel::new(Vec3::new(-1.00, 0.18, -1.38), false), // 3: rear-right
+            Wheel::new(Vec3::new(1.00, 0.18, 1.28), true),   // 0: front-left
+            Wheel::new(Vec3::new(-1.00, 0.18, 1.28), true),  // 1: front-right
+            Wheel::new(Vec3::new(1.00, 0.18, -1.48), false), // 2: rear-left
+            Wheel::new(Vec3::new(-1.00, 0.18, -1.48), false), // 3: rear-right
         ];
 
         let mass = 1250.0;
@@ -449,14 +503,14 @@ impl Vehicle {
             handbrake: false,
             wheels,
             powertrain: Powertrain::default(),
-            brake_torque: 7_000.0,
+            brake_torque: 7_200.0,
             brake_bias: 0.62,
-            handbrake_torque: 4_000.0,
-            arb_front: 12_000.0,
-            arb_rear: 15_000.0,
+            handbrake_torque: 4_800.0,
+            arb_front: 12_500.0,
+            arb_rear: 15_500.0,
             drag_area: 0.90,
-            lift_area: 0.70,
-            aero_balance: 0.42,
+            lift_area: 0.72,
+            aero_balance: 0.43,
             wheelbase: 2.76,
             track_width: 2.00,
             accumulator: 0.0,
@@ -467,6 +521,17 @@ impl Vehicle {
     #[inline]
     pub fn static_corner_load(&self) -> f32 {
         self.mass * GRAVITY * 0.25
+    }
+
+    /// Axle-specific static corner load accounting for front/rear CG offset.
+    #[inline]
+    pub fn static_axle_corner_load(&self, is_front: bool) -> f32 {
+        let z_f = self.wheels[0].local_mount.z.abs();
+        let z_r = self.wheels[2].local_mount.z.abs();
+        let wb = (z_f + z_r).max(0.5);
+        let front_frac = z_r / wb;
+        let frac = if is_front { front_frac } else { 1.0 - front_frac };
+        self.mass * GRAVITY * frac * 0.5
     }
 
     pub fn reset(&mut self) {
@@ -480,6 +545,7 @@ impl Vehicle {
         self.accumulator = 0.0;
         self.powertrain.gear = 1;
         self.powertrain.rpm = self.powertrain.idle_rpm;
+        self.powertrain.boost_bar = 0.0;
         self.powertrain.shift_timer = 0.0;
         self.powertrain.direction_dwell = 0.0;
         for w in self.wheels.iter_mut() {
@@ -553,10 +619,13 @@ fn apply_steering_geometry(car: &mut Vehicle) {
 }
 
 /// Minimum time in gear after a shift, and how much of it is a torque cut.
-const SHIFT_LOCKOUT: f32 = 0.30;
-const SHIFT_CUT: f32 = 0.16;
+/// Rallycross sequential dog-box shifts crisply (~110 ms cut).
+const SHIFT_LOCKOUT: f32 = 0.24;
+const SHIFT_CUT: f32 = 0.11;
 
-/// Advances the gearbox and returns per-wheel drive and brake torques (N m).
+/// Advances the gearbox, turbocharger spool, 1.5-way mechanical plated LSDs,
+/// and WRC hydraulic handbrake centre-diff decoupler, returning per-wheel
+/// drive and brake torques (N m).
 fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4]) {
     let wheel_radius = car.wheels[0].radius;
     let pt = &mut car.powertrain;
@@ -586,8 +655,13 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     };
 
     let total_ratio = pt.total_ratio();
-    let mean_spin =
-        0.25 * (car.wheels[0].spin + car.wheels[1].spin + car.wheels[2].spin + car.wheels[3].spin);
+    // When the WRC hydraulic handbrake decouples the centre diff, engine RPM
+    // couples to the front driven axle instead of bogging against locked rears!
+    let mean_spin = if car.handbrake {
+        0.5 * (car.wheels[0].spin + car.wheels[1].spin)
+    } else {
+        0.25 * (car.wheels[0].spin + car.wheels[1].spin + car.wheels[2].spin + car.wheels[3].spin)
+    };
     let shaft_rpm = mean_spin * total_ratio * 60.0 / (2.0 * PI);
 
     // Auto clutch: fully locked once the driveline is spinning above idle,
@@ -596,19 +670,36 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     let launch_rpm = pt.idle_rpm + throttle * (pt.peak_torque_rpm * 0.85 - pt.idle_rpm);
     let target_rpm =
         (lock * shaft_rpm.abs() + (1.0 - lock) * launch_rpm).clamp(pt.idle_rpm, pt.redline_rpm + 300.0);
-    pt.rpm += (target_rpm - pt.rpm) * (1.0 - (-dt * 25.0).exp());
+    pt.rpm += (target_rpm - pt.rpm) * (1.0 - (-dt * 26.0).exp());
 
-    // Automatic gearbox. Shift decisions run off *road* speed rather than wheel
-    // speed: a wheelspinning launch pins the engine on the limiter (as it
-    // should) without the gearbox hunting up and down chasing the spin.
+    // Turbocharger spool & rally Anti-Lag System (ALS):
+    // Exhaust energy builds boost above ~2,100 rpm under throttle; on lift-off
+    // above 3,800 rpm, rally ALS keeps ~0.35 bar ready so corner exits surge crisply.
+    let rpm_spool = ((pt.rpm - 1900.0) / 2800.0).clamp(0.0, 1.0);
+    let als_floor = if pt.rpm > 3800.0 { 0.24 * pt.max_boost_bar } else { 0.0 };
+    let target_boost = (rpm_spool * throttle.powf(0.85) * pt.max_boost_bar).max(als_floor);
+    let boost_rate = if target_boost > pt.boost_bar { 5.2 } else { 7.8 };
+    pt.boost_bar += (target_boost - pt.boost_bar) * (1.0 - (-dt * boost_rate).exp());
+    pt.boost_bar = pt.boost_bar.clamp(0.0, pt.max_boost_bar);
+
+    // Sequential rally gearbox: shift decisions run off *road* speed with real
+    // downshift over-rev protection (never money-shifting into a lower gear that
+    // would exceed 78% redline, even during deep sideways slides).
     let road_rpm = (v_fwd.abs() / wheel_radius) * total_ratio.abs() * 60.0 / (2.0 * PI);
     if pt.shift_timer <= 0.0 && pt.gear >= 1 {
-        if road_rpm > pt.redline_rpm * 0.92 && pt.gear < pt.top_gear() && throttle > 0.15 {
+        if road_rpm > pt.redline_rpm * 0.93 && pt.gear < pt.top_gear() && throttle > 0.15 {
             pt.gear += 1;
             pt.shift_timer = SHIFT_LOCKOUT;
-        } else if road_rpm < 2500.0 && pt.gear > 1 {
-            pt.gear -= 1;
-            pt.shift_timer = SHIFT_LOCKOUT;
+        } else if road_rpm < 3300.0 && pt.gear > 1 {
+            let lower_ratio = pt.gear_ratios[(pt.gear - 1) as usize] * pt.final_drive;
+            let lower_rpm = (v_fwd.abs() / wheel_radius) * lower_ratio * 60.0 / (2.0 * PI);
+            let wheel_lower_rpm = mean_spin.abs() * lower_ratio * 60.0 / (2.0 * PI);
+            if lower_rpm < pt.redline_rpm * 0.78 && wheel_lower_rpm < pt.redline_rpm * 0.88 {
+                pt.gear -= 1;
+                pt.shift_timer = SHIFT_LOCKOUT;
+                // Rev-match throttle blip on downshift
+                pt.rpm = (pt.rpm + 650.0).min(pt.redline_rpm * 0.88);
+            }
         }
     }
 
@@ -624,32 +715,49 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
         pt.engine_torque(pt.rpm) * throttle - pt.engine_drag(pt.rpm, throttle);
     let axle_torque = crank_torque * pt.total_ratio() * pt.efficiency * clutch;
 
-    // Centre differential split, then a viscous LSD inside each axle and across
-    // the centre. Lifting a wheel or spinning one axle now actually costs drive.
+    // Centre differential split + WRC hydraulic handbrake centre-diff decoupler!
+    // Pulling the handbrake disconnects rear drive & centre lock so the rear axle
+    // snaps loose cleanly while the fronts remain driven through the hairpin.
     let mut drive = [0.0_f32; 4];
-    drive[0] = axle_torque * pt.front_bias * 0.5;
+    let (front_axle_t, rear_axle_t) = if car.handbrake {
+        (axle_torque * 0.65, 0.0)
+    } else {
+        (axle_torque * pt.front_bias, axle_torque * (1.0 - pt.front_bias))
+    };
+    drive[0] = front_axle_t * 0.5;
     drive[1] = drive[0];
-    drive[2] = axle_torque * (1.0 - pt.front_bias) * 0.5;
+    drive[2] = rear_axle_t * 0.5;
     drive[3] = drive[2];
 
+    // 1.5-way plated mechanical + viscous LSDs inside each axle:
+    // Stronger lock under power (power_ramp) than under coast/braking (coast_ramp)
+    // so turn-in stays sharp off-throttle and 4WD traction hooks up hard on exit!
+    let front_ramp = if front_axle_t >= 0.0 { pt.lsd_power_ramp } else { pt.lsd_coast_ramp };
+    let front_cap = (pt.lsd_preload + front_ramp * front_axle_t.abs()).min(pt.lsd_axle_max);
+    let front_dw = car.wheels[1].spin - car.wheels[0].spin;
     let front_lock =
-        ((car.wheels[1].spin - car.wheels[0].spin) * pt.lsd_axle).clamp(-pt.lsd_axle_max, pt.lsd_axle_max);
+        (front_dw * pt.lsd_axle + (front_dw * 3.0).tanh() * pt.lsd_preload).clamp(-front_cap, front_cap);
     drive[0] += front_lock;
     drive[1] -= front_lock;
 
-    let rear_lock =
-        ((car.wheels[3].spin - car.wheels[2].spin) * pt.lsd_axle).clamp(-pt.lsd_axle_max, pt.lsd_axle_max);
-    drive[2] += rear_lock;
-    drive[3] -= rear_lock;
+    if !car.handbrake {
+        let rear_ramp = if rear_axle_t >= 0.0 { pt.lsd_power_ramp } else { pt.lsd_coast_ramp };
+        let rear_cap = (pt.lsd_preload + rear_ramp * rear_axle_t.abs()).min(pt.lsd_axle_max);
+        let rear_dw = car.wheels[3].spin - car.wheels[2].spin;
+        let rear_lock =
+            (rear_dw * pt.lsd_axle + (rear_dw * 3.0).tanh() * pt.lsd_preload).clamp(-rear_cap, rear_cap);
+        drive[2] += rear_lock;
+        drive[3] -= rear_lock;
 
-    let front_avg = 0.5 * (car.wheels[0].spin + car.wheels[1].spin);
-    let rear_avg = 0.5 * (car.wheels[2].spin + car.wheels[3].spin);
-    let centre_lock =
-        ((rear_avg - front_avg) * pt.lsd_centre).clamp(-pt.lsd_centre_max, pt.lsd_centre_max);
-    drive[0] += centre_lock * 0.5;
-    drive[1] += centre_lock * 0.5;
-    drive[2] -= centre_lock * 0.5;
-    drive[3] -= centre_lock * 0.5;
+        let front_avg = 0.5 * (car.wheels[0].spin + car.wheels[1].spin);
+        let rear_avg = 0.5 * (car.wheels[2].spin + car.wheels[3].spin);
+        let centre_lock =
+            ((rear_avg - front_avg) * pt.lsd_centre).clamp(-pt.lsd_centre_max, pt.lsd_centre_max);
+        drive[0] += centre_lock * 0.5;
+        drive[1] += centre_lock * 0.5;
+        drive[2] -= centre_lock * 0.5;
+        drive[3] -= centre_lock * 0.5;
+    }
 
     // Brakes: torque capacity per corner, applied later as a spin-arresting
     // friction torque so lockup emerges instead of being scripted.
@@ -692,7 +800,16 @@ pub fn max_steer_angle(speed_mps: f32) -> f32 {
 /// inhabits exactly the vehicle a human does instead of writing the road-wheel
 /// angle directly and getting dynamics no driver could produce.
 pub fn apply_steer_input(car: &mut Vehicle, input: f32, dt: f32) {
-    let max_steer = max_steer_angle(car.velocity.length());
+    let base_max = max_steer_angle(car.velocity.length());
+    // When actively countersteering into a rally slide (`input` opposing rear slip
+    // angle), open additional steering lock up to `MAX_STEER_LOCK` so high-speed
+    // drifts can be caught cleanly without sacrificing straight-ahead precision.
+    let rear_slip = 0.5 * (car.wheels[2].slip_angle + car.wheels[3].slip_angle);
+    let max_steer = if input * rear_slip < -0.02 {
+        (base_max + rear_slip.abs() * 0.75).min(MAX_STEER_LOCK)
+    } else {
+        base_max
+    };
 
     let target = input.clamp(-1.0, 1.0) * max_steer;
     let returning =
@@ -700,6 +817,24 @@ pub fn apply_steer_input(car: &mut Vehicle, input: f32, dt: f32) {
     let rate = if returning { STEER_RETURN_RATE } else { STEER_RATE };
     let delta = (target - car.steering_angle).clamp(-rate * dt, rate * dt);
     car.steering_angle = (car.steering_angle + delta).clamp(-max_steer, max_steer);
+}
+
+/// Two-stage digressive rally damper (Reiger / Ohlins valving):
+/// firm low-speed damping for crisp roll/pitch control, blowing off to `0.42x`
+/// above `0.28 m/s` so curbs, gravel washboard and jump landings are absorbed
+/// cleanly without pogo-sticking the chassis.
+#[inline]
+fn digressive_damper(vel: f32, c_bump: f32, c_rebound: f32) -> f32 {
+    const KNEE: f32 = 0.28;
+    const HIGH_RATIO: f32 = 0.42;
+    let c = if vel < 0.0 { c_bump } else { c_rebound };
+    let av = vel.abs();
+    let mag = if av <= KNEE {
+        av * c
+    } else {
+        (KNEE + (av - KNEE) * HIGH_RATIO) * c
+    };
+    vel.signum() * mag
 }
 
 /// One fixed-step integration of the full vehicle. Pure data in / data out —
@@ -712,6 +847,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
     }
 
     let rot = transform.rotation;
+    let inv_rot = rot.inverse();
     let pos = transform.translation;
     let up = rot * Vec3::Y;
     let forward = rot * Vec3::Z;
@@ -722,20 +858,27 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
     let v_fwd = vel.dot(forward);
     let (drive_torque, brake_torque) = powertrain_step(car, v_fwd, dt);
 
-    let fz_ref = car.static_corner_load();
+    let fz_ref_front = car.static_axle_corner_load(true);
+    let fz_ref_rear = car.static_axle_corner_load(false);
 
-    // -- Pass 1: suspension geometry, so the anti-roll bars can see both sides.
+    // -- Pass 1: true strut-axis suspension geometry (sampling the terrain directly
+    //    beneath the tilted wheel contact patch, not vertically below the top mount!)
+    //    so the anti-roll bars see both sides accurately on slopes, curbs & roll.
     let mut ground = [None; 4];
     for i in 0..4 {
         let w = car.wheels[i];
         let mount = transform.transform_point(w.local_mount);
-        let g = track.sample_ground(mount.x, mount.z);
+        let prev_strut = (w.rest_length - w.compression + w.radius).clamp(w.radius, w.rest_length + w.radius);
+        let probe = mount - up * prev_strut;
+        let g = track.sample_ground(probe.x, probe.z);
+        let p0 = Vec3::new(probe.x, g.height, probe.z);
         let cos_n = up.dot(g.normal).clamp(0.25, 1.0);
-        // Distance along the strut from the mount to the contact patch.
-        let gap = ((mount.y - g.height) * g.normal.y - w.radius) / cos_n;
+        // Exact 3D ray-plane intersection distance along the tilted strut axis.
+        let gap = (mount - p0).dot(g.normal) / cos_n - w.radius;
         let compression = (w.rest_length - gap).clamp(0.0, w.travel);
         car.wheels[i].compression = compression;
         car.wheels[i].grounded = compression > 0.0;
+        car.wheels[i].on_curb = compression > 0.0 && g.on_curb;
         ground[i] = Some((mount, g));
     }
 
@@ -744,14 +887,20 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
 
     let mut total_force = Vec3::new(0.0, -GRAVITY * car.mass, 0.0);
     let mut total_torque = Vec3::ZERO;
+    let speed = vel.length();
 
-    // -- Pass 2: suspension loads and tyre forces.
+    // -- Pass 2: suspension loads, camber kinematics, and rally tyre/surface forces.
     for i in 0..4 {
         let mut w = car.wheels[i];
         let Some((mount, g)) = ground[i] else { continue };
 
+        // Dynamic MacPherson/double-wishbone camber curve (negative = top inward)
+        let static_camber = if w.is_front { -0.032_f32 } else { -0.021_f32 };
+        let bump_camber = -0.11 * (w.compression - 0.10);
+        w.camber = (static_camber + bump_camber).clamp(-0.14, 0.06);
+
         if !w.grounded {
-            // Airborne: bleed the carcass deflection and let the wheel spin free
+            // Airborne: bleed carcass deflection, cool tyre gently, spin wheel free
             // against bearing drag only.
             let decay = (-dt * 20.0).exp();
             w.defl_lon *= decay;
@@ -761,6 +910,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
             w.force_lat = 0.0;
             w.slip_ratio = 0.0;
             w.slip_angle = 0.0;
+            w.temp_c += (20.0 - w.temp_c) * (0.04 + 0.004 * speed) * dt;
             let spin_change = drive_torque[i] / w.inertia * dt - w.spin * 0.4 * dt;
             let mut spin = w.spin + spin_change;
             let dw = brake_torque[i] / w.inertia * dt;
@@ -778,13 +928,15 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         let v_mount = vel + omega.cross(mount_arm);
 
         // Damper velocity relative to the ground, including the rate at which
-        // the terrain itself rises under the wheel.
+        // the terrain/curb/washboard itself rises under the wheel.
         let terrain_rise = g.slope.x * v_mount.x + g.slope.y * v_mount.z;
         let susp_vel = (v_mount - Vec3::Y * terrain_rise).dot(up);
-        let damping = if susp_vel < 0.0 { w.bump_damping } else { w.rebound_damping };
+        let damper_force = digressive_damper(susp_vel, w.bump_damping, w.rebound_damping);
 
+        // Progressive hydraulic bump-stop in top 18% of travel + gentle droop check
         let bump_stop = (w.compression - w.travel * 0.82).max(0.0);
-        let mut fz = w.compression * w.spring - susp_vel * damping + bump_stop * bump_stop * 450_000.0;
+        let mut fz =
+            w.compression * w.spring - damper_force + bump_stop * bump_stop * 480_000.0;
 
         fz += match i {
             0 => arb_front,
@@ -795,18 +947,25 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         let fz = fz.max(0.0);
         w.load = fz;
 
-        // Contact-plane basis for this wheel.
+        // Contact-plane basis for this wheel (`left_c = n x fwd_c` points +X / left).
         let heading = Quat::from_axis_angle(up, w.steer) * forward;
         let fwd_c = (heading - n * heading.dot(n)).normalize_or_zero();
-        let right_c = n.cross(fwd_c);
+        let left_c = n.cross(fwd_c);
 
         let v_contact = vel + omega.cross(arm);
         let v_lon = v_contact.dot(fwd_c);
-        let v_lat = v_contact.dot(right_c);
+        let v_lat = v_contact.dot(left_c);
 
-        // Transient brush model. At speed this relaxes to the steady-state slip
-        // ratio / slip angle; near a standstill it integrates like a spring,
-        // which is what holds the car still instead of letting it buzz or creep.
+        // Road-relative inclination angle (rad, positive = top of tyre leaning toward +left_c).
+        // Left wheels have negative camber leaning toward -left_c; right wheels toward +left_c.
+        let chassis_lean_left = up.dot(left_c).clamp(-0.7, 0.7).asin();
+        let camber_sign = if w.is_left { 1.0 } else { -1.0 };
+        let incl_left = chassis_lean_left + camber_sign * w.camber;
+        // Effective road-relative camber (negative = top tilted inward toward turn centre is good)
+        let camber_grip = (1.0 - 0.14 * (incl_left * 2.2).powi(2)).clamp(0.85, 1.02);
+
+        // Transient brush carcass model. At speed this relaxes to steady-state slip
+        // ratio / slip angle; near standstill it integrates like a spring (real stiction).
         let v_sx = w.spin * w.radius - v_lon;
         let v_sy = -v_lat;
         let decay = v_lon.abs() + RELAX_FLOOR;
@@ -821,27 +980,80 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         w.slip_angle = tan_alpha.atan();
 
         let surface = g.surface;
-        let mu = surface.friction_coefficient()
-            * (1.0 - LOAD_SENSITIVITY * ((fz / fz_ref).clamp(0.0, 3.0) - 1.0)).clamp(0.55, 1.30);
+        let fz_ref = if w.is_front { fz_ref_front } else { fz_ref_rear };
+        let load_sens =
+            (1.0 - LOAD_SENSITIVITY * ((fz / fz_ref).clamp(0.0, 3.0) - 1.0)).clamp(0.55, 1.30);
 
-        // Combined slip: normalise each channel by its own peak, then run the
-        // resultant through one curve. The friction ellipse is implicit.
+        // Thermal grip envelope: full grip from cool/warm through 110°C, gentle fade if
+        // sustained locked-wheel abuse overheats the carcass past 115..145°C.
+        let overheat = ((w.temp_c - 112.0) / 38.0).clamp(0.0, 1.0);
+        let temp_grip = 1.0 - 0.10 * overheat;
+
+        let (mu_lon_base, mu_lat_base) = surface.friction_lon_lat();
+        let common_mul = g.grip_mul * load_sens * camber_grip * temp_grip;
+        let mu_lon = mu_lon_base * common_mul;
+        let mu_lat = mu_lat_base * common_mul;
+
+        // Anisotropic combined-slip friction ellipse: normalise each channel by its own peak,
+        // evaluate one Pacejka curve, then scale longitudinal & lateral peaks cleanly.
         let sx = kappa / surface.peak_slip_ratio();
         let sy = tan_alpha / surface.peak_tan_slip_angle();
         let s = (sx * sx + sy * sy).sqrt();
-        let magnitude = mu * fz * surface.tire_curve().eval(s);
-        let (f_lon, f_lat) = if s > 1.0e-5 {
-            (magnitude * sx / s, magnitude * sy / s)
+        let curve = surface.tire_curve().eval(s);
+        let (f_lon, mut f_lat) = if s > 1.0e-5 {
+            let ux = sx / s;
+            let uy = sy / s;
+            (mu_lon * fz * curve * ux, mu_lat * fz * curve * uy)
         } else {
             (0.0, 0.0)
         };
+
+        // Camber thrust: a tilted pneumatic tyre generates subtle lateral pull in the
+        // direction its top leans (fades smoothly to zero at standstill so parked cars don't creep).
+        let roll_fade = (v_lon.abs() / 2.0).clamp(0.0, 1.0);
+        f_lat += 0.040 * fz * incl_left.sin() * roll_fade;
+
         w.force_lon = f_lon;
         w.force_lat = f_lat;
 
-        // Wheel spin: drive torque against the tyre reaction and rolling drag,
-        // then brake torque applied as a friction clamp so it can lock but never
-        // drag the wheel backwards.
-        let rolling = -(w.spin * 5.0).tanh() * surface.rolling_resistance() * fz * w.radius;
+        // Loose-surface lateral plowing / bulldozing resistance (gravel & snow wedge):
+        // pitching the car sideways scrubs speed naturally like a real Scandinavian flick,
+        // while straight-line rolling (`sin_a ~= 0`) stays completely unhindered.
+        let mut f_plow = Vec3::ZERO;
+        if g.loose_depth > 0.01 {
+            let v_horiz = fwd_c * v_lon + left_c * v_lat;
+            let vh_len = v_horiz.length();
+            if vh_len > 0.5 {
+                let sin_a = w.slip_angle.sin();
+                let plow_mag =
+                    g.loose_depth * fz * 0.18 * (sin_a * sin_a) * (vh_len / 3.5).clamp(0.0, 1.0);
+                f_plow = -(v_horiz / vh_len) * plow_mag;
+            }
+        }
+
+        // Pneumatic trail self-aligning torque (Mz): stabilizes turn-in while gripping,
+        // then drops and gently reverses past peak slip so slides feel progressive & alive.
+        let trail = 0.040 * (1.0 - 0.50 * s) * (-0.42 * s).exp();
+        let aligning_torque = n * (-trail * f_lat);
+
+        // Update tyre carcass temperature from frictional slip power + surface/air cooling.
+        let slip_power = (f_lon * v_sx + f_lat * v_sy).abs();
+        let ambient = surface.ambient_temp_c();
+        let cool_rate = if surface == SurfaceType::SnowIce {
+            0.09 + 0.008 * speed
+        } else {
+            0.035 + 0.004 * speed
+        };
+        w.temp_c = (w.temp_c + slip_power * 0.00045 * dt + (ambient - w.temp_c) * cool_rate * dt)
+            .clamp(ambient, 155.0);
+
+        // Wheel spin: drive torque against tyre reaction + surface/off-road rolling drag,
+        // then brake torque applied as a friction clamp so it can lock cleanly.
+        let rolling = -(w.spin * 5.0).tanh()
+            * surface.rolling_resistance()
+            * g.rolling_drag_mul
+            * fz
+            * w.radius;
         let mut spin = w.spin + (drive_torque[i] - f_lon * w.radius + rolling) / w.inertia * dt;
         let dw = brake_torque[i] / w.inertia * dt;
         spin = if spin.abs() <= dw { 0.0 } else { spin - dw * spin.signum() };
@@ -850,27 +1062,39 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
 
         // Forces act at the contact patch, not at the hub - that offset is what
         // produces body roll, dive and squat.
-        let force = n * fz + fwd_c * f_lon + right_c * f_lat;
+        let force = n * fz + fwd_c * f_lon + left_c * f_lat + f_plow;
         total_force += force;
-        total_torque += arm.cross(force);
+        total_torque += arm.cross(force) + aligning_torque;
 
         car.wheels[i] = w;
     }
 
-    // -- Aerodynamics.
-    let speed = vel.length();
+    // -- Body-frame anisotropic aerodynamics (higher side-area drag during slides,
+    //    and forward-airspeed downforce acting along chassis `-up` over crests & jumps).
     if speed > 0.01 {
-        total_force += -vel * (0.5 * AIR_DENSITY * car.drag_area * speed);
-    }
-    let downforce = 0.5 * AIR_DENSITY * car.lift_area * speed * speed;
-    if downforce > 0.0 {
-        let half_wb = car.wheelbase * 0.5;
-        let front_arm = rot * Vec3::new(0.0, 0.0, half_wb);
-        let rear_arm = rot * Vec3::new(0.0, 0.0, -half_wb);
-        let f_front = Vec3::NEG_Y * (downforce * car.aero_balance);
-        let f_rear = Vec3::NEG_Y * (downforce * (1.0 - car.aero_balance));
-        total_force += f_front + f_rear;
-        total_torque += front_arm.cross(f_front) + rear_arm.cross(f_rear);
+        let v_body = inv_rot * vel;
+        let half_rho = 0.5 * AIR_DENSITY;
+        let side_drag_area = car.drag_area * 2.05;
+        let vert_drag_area = car.drag_area * 1.55;
+        let drag_body = Vec3::new(
+            -half_rho * side_drag_area * v_body.x * v_body.x.abs(),
+            -half_rho * vert_drag_area * v_body.y * v_body.y.abs(),
+            -half_rho * car.drag_area * v_body.z * v_body.z.abs(),
+        );
+        total_force += rot * drag_body;
+
+        let v_air_fwd = v_body.z.max(0.0);
+        let downforce = half_rho * car.lift_area * v_air_fwd * v_air_fwd;
+        if downforce > 0.0 {
+            let z_f = car.wheels[0].local_mount.z;
+            let z_r = car.wheels[2].local_mount.z;
+            let front_arm = rot * Vec3::new(0.0, 0.0, z_f);
+            let rear_arm = rot * Vec3::new(0.0, 0.0, z_r);
+            let f_front = -up * (downforce * car.aero_balance);
+            let f_rear = -up * (downforce * (1.0 - car.aero_balance));
+            total_force += f_front + f_rear;
+            total_torque += front_arm.cross(f_front) + rear_arm.cross(f_rear);
+        }
     }
 
     // -- Chassis floor & bumper contact against the true 3D terrain normal so a
@@ -910,7 +1134,6 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
 
     // Rigid-body rotation solved in the body frame, including the gyroscopic
     // term, so pitch/roll/yaw stay properly coupled during flicks and jumps.
-    let inv_rot = rot.inverse();
     let w_body = inv_rot * car.angular_velocity;
     // Small, physically motivated body-frame damping (aero yaw stability plus
     // driveline and bushing losses). Nothing like the blanket velocity decay
@@ -1149,6 +1372,61 @@ mod tests {
             car.wheels[2].slip_ratio < -0.5,
             "locked rear should show large negative slip ratio"
         );
+        // WRC hydraulic centre-diff decoupler: front wheels stay free-rolling/driven
+        // instead of being dragged down by the locked rear axle.
+        assert!(
+            car.wheels[0].spin > 10.0 && car.wheels[1].spin > 10.0,
+            "front wheels should remain un-locked when centre diff decouples: {} / {}",
+            car.wheels[0].spin,
+            car.wheels[1].spin
+        );
+    }
+
+    #[test]
+    fn turbo_boost_spools_under_throttle_and_decays_on_lift() {
+        let (track, mut car, mut tr) = spawn();
+        car.throttle = 1.0;
+        run(&mut car, &mut tr, &track, 2.5);
+        let peak_boost = car.powertrain.boost_bar;
+        assert!(
+            peak_boost > 0.9,
+            "turbo failed to spool under WOT: {peak_boost:.2} bar"
+        );
+
+        car.throttle = 0.0;
+        run(&mut car, &mut tr, &track, 0.8);
+        assert!(
+            car.powertrain.boost_bar < peak_boost - 0.35,
+            "boost did not dump on throttle lift: {peak_boost:.2} -> {:.2}",
+            car.powertrain.boost_bar
+        );
+    }
+
+    #[test]
+    fn curbs_and_gravel_washboard_work_suspension_and_offroad_drag() {
+        let track = Track::default();
+        // Riding on the asphalt straight centreline vs riding the 1.25 m apex rumble curb
+        let centre = track.sample_ground(0.0, -90.0);
+        let curb = track.sample_ground(9.5, -90.0);
+        let verge = track.sample_ground(13.0, -90.0);
+        assert!(!centre.on_curb && curb.on_curb, "expected curb detection at 9.5 m");
+        assert!(
+            curb.height > centre.height + 0.03,
+            "physical curb should rise above flat road ({:.3} vs {:.3})",
+            curb.height,
+            centre.height
+        );
+        assert!(
+            verge.rolling_drag_mul > 1.5 && verge.grip_mul < 0.95,
+            "off-road verge should increase rolling drag ({}) and lower grip ({})",
+            verge.rolling_drag_mul,
+            verge.grip_mul
+        );
+
+        // Gravel section has non-zero loose depth for sideways plowing resistance
+        let gravel = track.sample_ground(175.0, 55.0);
+        assert_eq!(gravel.surface, SurfaceType::Gravel);
+        assert!(gravel.loose_depth > 0.4, "gravel should carry loose_depth");
     }
 
     #[test]
@@ -1245,7 +1523,7 @@ mod tests {
         let sites = [
             ("asphalt ", 0.0_f32, -90.0_f32, 0.0_f32, 24.0_f32),
             ("gravel  ", 175.0, 55.0, -2.96, 16.0),
-            ("snow/ice", 65.0, -75.0, -2.46, 10.0),
+            ("snow/ice", 104.0, -72.0, -2.70, 10.0),
         ];
         for (name, x, z, yaw, entry) in sites {
             let ground = track.height(x, z);

@@ -158,6 +158,21 @@ impl RoadPerception {
         }
     }
 
+    /// Returns the perceived surface closest to forward distance `z` (m).
+    pub fn surface_at(&self, z: f32) -> SurfaceType {
+        if self.samples.is_empty() {
+            return if z < 20.0 {
+                self.near_surface
+            } else {
+                self.ahead_surface
+            };
+        }
+        self.samples
+            .iter()
+            .min_by(|a, b| (a.z - z).abs().total_cmp(&(b.z - z).abs()))
+            .map_or(self.near_surface, |s| s.surface)
+    }
+
     /// Estimated road curvature (1/m, positive left) at forward distance `z`.
     pub fn curvature_at(&self, z: f32) -> f32 {
         let dx = self.poly_c1 + 2.0 * self.poly_c2 * z;

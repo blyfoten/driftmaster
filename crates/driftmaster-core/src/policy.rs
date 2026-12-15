@@ -1,17 +1,18 @@
 //! Pure-Rust Neural Network Policy for Sensor-Only Rallycross Drifting.
 //!
-//! Architecture: `40 -> 48 (tanh) -> 32 (tanh) -> 3` (`[steer, pedal, handbrake]`).
+//! Architecture: `48 -> 96 (tanh) -> 64 (tanh) -> 3` (`[steer, pedal, handbrake]`).
 //!
-//! All 40 input features come strictly from onboard vehicle sensors:
-//! - Forward hood camera pixels ([`RoadPerception`] extracted by [`crate::vision::perceive_road`])
+//! All 48 input features come strictly from onboard vehicle sensors:
+//! - Forward windshield camera pixels ([`RoadPerception`] from [`crate::vision_net::RoadVisionNet`] v2)
 //! - 6-DOF CG IMU ([`ImuSample`])
 //! - Onboard CAN-bus / ECU sensors ([`VehicleSensors`]: 4 wheel speeds, rack steer
 //!   angle, engine RPM, engine torque, gear, current pedals)
 //! - Onboard Visual-Inertial Odometry ([`VisualInertialEstimator`])
 //!
 //! Zero ESP, zero hardcoded ice torque caps, zero map/GPS access: the neural
-//! weights themselves learn corner braking, ice throttle modulation from live
-//! wheelspin feedback, active drifting, and countersteering through RL training.
+//! weights themselves learn apex-cutting racing lines, high-speed tarmac pace,
+//! early braking into Snow/Ice & downhill corners, active 4WD drifting, and
+//! countersteering purely through RL training.
 
 use crate::camera::{CameraConfig, ImuSample, VehicleSensors};
 use crate::env::{Action, Rng};
@@ -21,15 +22,15 @@ use crate::track::Track;
 use crate::vision::{RoadPerception, VisualInertialEstimator};
 use crate::vision_net::{decode_road_prediction, ground_truth_road_target};
 
-pub const OBS_DIM: usize = 40;
-pub const H1_DIM: usize = 48;
-pub const H2_DIM: usize = 32;
+pub const OBS_DIM: usize = 48;
+pub const H1_DIM: usize = 96;
+pub const H2_DIM: usize = 64;
 pub const ACT_DIM: usize = 3;
 
-/// Fixed lookahead distances (m) sampled from the camera's perceived road corridor.
-pub const CAM_LOOKAHEAD_Z: [f32; 6] = [6.0, 12.0, 19.0, 28.0, 39.0, 52.0];
+/// Fixed lookahead distances (m) sampled from RoadVisionNet v2's 90 m road corridor.
+pub const CAM_LOOKAHEAD_Z: [f32; 8] = [6.0, 12.0, 19.0, 28.0, 39.0, 52.0, 66.0, 82.0];
 
-/// Builds the 40-dimensional strictly onboard sensor observation vector.
+/// Builds the 48-dimensional strictly onboard sensor observation vector.
 pub fn build_sensor_obs(
     road: &RoadPerception,
     imu: &ImuSample,
@@ -39,7 +40,7 @@ pub fn build_sensor_obs(
     let mut o = [0.0_f32; OBS_DIM];
     let mut k = 0;
 
-    // 1. 6-DOF CG IMU (6)
+    // 1. 6-DOF CG IMU (6): [0..6]
     o[k] = (imu.accel_body.x / GRAVITY).clamp(-3.0, 3.0);
     o[k + 1] = ((imu.accel_body.y - GRAVITY) / GRAVITY).clamp(-3.0, 3.0);
     o[k + 2] = (imu.accel_body.z / GRAVITY).clamp(-3.0, 3.0);
@@ -48,7 +49,7 @@ pub fn build_sensor_obs(
     o[k + 5] = imu.gyro_body.z.clamp(-4.0, 4.0);
     k += 6;
 
-    // 2. Onboard CAN-bus / ECU sensors: 4 wheel speeds + per-wheel slip vs VIO (8)
+    // 2. Onboard CAN-bus / ECU sensors: 4 wheel speeds + per-wheel slip vs VIO (8): [6..14]
     let ws = veh.wheel_speeds_mps();
     let v_est_z = vio.vel_body.z;
     for i in 0..4 {
@@ -60,7 +61,7 @@ pub fn build_sensor_obs(
     }
     k += 4;
 
-    // 3. Steering rack, powertrain & pedals (6)
+    // 3. Steering rack, powertrain & pedals (6): [14..20]
     o[k] = (veh.steering_angle / 0.52).clamp(-1.5, 1.5);
     o[k + 1] = (veh.engine_rpm / 7200.0).clamp(0.0, 1.3);
     o[k + 2] = (veh.engine_torque_nm / 340.0).clamp(-0.5, 1.2);
@@ -69,39 +70,87 @@ pub fn build_sensor_obs(
     o[k + 5] = veh.brake.clamp(0.0, 1.0);
     k += 6;
 
-    // 4. Visual-Inertial Odometry fused chassis state (4)
+    // 4. Visual-Inertial Odometry fused chassis state (4): [20..24]
     o[k] = (vio.vel_body.z / 35.0).clamp(-1.0, 2.0);
     o[k + 1] = (vio.vel_body.x / 15.0).clamp(-2.0, 2.0);
     o[k + 2] = vio.body_slip_rad().clamp(-1.5, 1.5);
     o[k + 3] = (vio.est_mu / 1.3).clamp(0.1, 1.3);
     k += 4;
 
-    // 5. Camera-perceived road geometry & surfaces (16)
+    // 5. Camera-perceived 3D road geometry, hill slope & 3-zone surfaces (24): [24..48]
     o[k] = if road.valid { road.visibility.clamp(0.05, 1.0) } else { 0.0 };
     o[k + 1] = (road.road_center_x / 10.0).clamp(-2.0, 2.0);
     o[k + 2] = road.road_heading.clamp(-1.5, 1.5);
     k += 3;
 
+    // 8 lateral lookahead points out to 82 m [27..35]
     for (i, &z) in CAM_LOOKAHEAD_Z.iter().enumerate() {
         let x = road.target_x_at(z).unwrap_or(road.road_center_x);
         o[k + i] = (x / 20.0).clamp(-2.5, 2.5);
     }
-    k += 6;
+    k += 8;
 
+    // 3D hill elevation ahead from RoadVisionNet v2 [35..38]
+    o[k] = (road.target_y_at(16.0) / 8.0).clamp(-2.0, 2.0);
+    o[k + 1] = (road.target_y_at(40.0) / 12.0).clamp(-2.0, 2.0);
+    o[k + 2] = (road.target_y_at(72.0) / 16.0).clamp(-2.0, 2.0);
+    k += 3;
+
+    // Road half-width & normalized curb-edge position (enables confident apex cutting!) [38..40]
+    let half_w = (road.road_width * 0.5).clamp(6.0, 12.0);
+    o[k] = (half_w / 10.0).clamp(0.5, 1.3);
+    o[k + 1] = (road.road_center_x / half_w).clamp(-1.8, 1.8);
+    k += 2;
+
+    // Curvature & 3-zone surface grip ahead (10 m / 32 m / 60 m) + horizon [40..48]
     let far_z = road.samples.last().map_or(0.0, |s| s.z);
+    let mu_near = road.near_surface.friction_coefficient();
+    let mu_mid = road.surface_at(32.0).friction_coefficient();
+    let mu_far = road.surface_at(60.0).friction_coefficient();
     o[k] = (road.near_curvature * 25.0).clamp(-3.0, 3.0);
     o[k + 1] = (road.peak_curvature * 25.0).clamp(-3.0, 3.0);
-    o[k + 2] = (road.peak_curvature_dist / 70.0).clamp(0.0, 2.0);
-    o[k + 3] = (road.near_surface.friction_coefficient() / 1.3).clamp(0.1, 1.3);
-    o[k + 4] = (road.ahead_surface.friction_coefficient() / 1.3).clamp(0.1, 1.3);
-    o[k + 5] = road
+    o[k + 2] = (road.peak_curvature_dist / 80.0).clamp(0.0, 1.5);
+    o[k + 3] = (mu_near / 1.3).clamp(0.1, 1.3);
+    o[k + 4] = (mu_mid / 1.3).clamp(0.1, 1.3);
+    o[k + 5] = (mu_far / 1.3).clamp(0.1, 1.3);
+    o[k + 6] = road
         .transition_dist
         .map_or(0.0, |d| (1.0 - d / 80.0).clamp(0.0, 1.0));
-    // Exact visible road horizon distance (scales across the 90 m windshield sightline!)
-    o[k + 6] = (far_z / 90.0).clamp(0.0, 1.2);
-    k += 7;
+    o[k + 7] = (far_z / 90.0).clamp(0.0, 1.2);
+    k += 8;
 
     debug_assert_eq!(k, OBS_DIM);
+    o
+}
+
+/// Exact left <-> right physical mirror of a 48-dim sensor observation vector.
+pub fn mirror_sensor_obs(obs: &[f32; OBS_DIM]) -> [f32; OBS_DIM] {
+    let mut o = *obs;
+    // IMU: negate Ax (0), Gy (4), Gz (5)
+    o[0] = -o[0];
+    o[4] = -o[4];
+    o[5] = -o[5];
+    // Wheel speeds [6..10] and wheel slips [10..14]: swap FL<->FR, RL<->RR
+    o.swap(6, 7);
+    o.swap(8, 9);
+    o.swap(10, 11);
+    o.swap(12, 13);
+    // Steering angle (14)
+    o[14] = -o[14];
+    // VIO: vel_x (21), body_slip (22)
+    o[21] = -o[21];
+    o[22] = -o[22];
+    // Camera lateral geometry: road_center_x (25), road_heading (26), 8 lookahead x (27..35),
+    // normalized curb-edge margin (39), near_k (40), peak_k (41).
+    // (3D hill y(z) in 35..38 stays unchanged!)
+    o[25] = -o[25];
+    o[26] = -o[26];
+    for idx in 27..35 {
+        o[idx] = -o[idx];
+    }
+    o[39] = -o[39];
+    o[40] = -o[40];
+    o[41] = -o[41];
     o
 }
 
@@ -291,22 +340,26 @@ pub fn simulate_camera_perception(
     let cfg = CameraConfig::default();
     let (mut tgt, _) = ground_truth_road_target(track, transform, &cfg);
 
-    // Smooth correlated curve perturbation matching RoadVisionNet's unseen RMSE
+    // Smooth correlated curve perturbation matching RoadVisionNet v2's unseen RMSE
     // (avoiding high-frequency white noise that blows up 2nd-derivative curvature!)
-    let bias_m = rng.range(-0.55, 0.55);
-    let slope_err = rng.range(-0.022, 0.022);
-    let curv_err = rng.range(-0.0025, 0.0025);
+    let bias_m = rng.range(-0.50, 0.50);
+    let slope_err = rng.range(-0.020, 0.020);
+    let curv_err = rng.range(-0.0022, 0.0022);
+    let y_bias_m = rng.range(-0.35, 0.35);
+    let y_slope_err = rng.range(-0.012, 0.012);
     for (i, &z) in crate::vision_net::VISION_Z.iter().enumerate() {
-        let local_m = rng.range(-0.06, 0.06);
+        let local_m = rng.range(-0.05, 0.05);
         let dx = bias_m + slope_err * z + 0.5 * curv_err * z * z + local_m;
+        let dy = y_bias_m + y_slope_err * z + rng.range(-0.04, 0.04);
         tgt[i] = (tgt[i] + dx / 25.0).clamp(-2.0, 2.0);
+        tgt[10 + i] = (tgt[10 + i] + dy / 10.0).clamp(-2.2, 2.2);
     }
-    tgt[10] = (tgt[10] + rng.range(-0.05, 0.05)).clamp(0.4, 1.2);
-    tgt[11] = (tgt[11] + rng.range(-0.06, 0.06)).clamp(-1.4, 1.4);
-    tgt[12] = (tgt[12] + rng.range(-0.12, 0.12)).clamp(-3.2, 3.2);
-    tgt[13] = (tgt[13] + rng.range(-0.18, 0.18)).clamp(-3.2, 3.2);
-    tgt[14] = (tgt[14] + rng.range(-0.06, 0.06)).clamp(0.0, 1.2);
-    tgt[24] = (tgt[24] + rng.range(-0.06, 0.06)).clamp(0.12, 1.05);
+    tgt[20] = (tgt[20] + rng.range(-0.04, 0.04)).clamp(0.4, 1.2);
+    tgt[21] = (tgt[21] + rng.range(-0.05, 0.05)).clamp(-1.4, 1.4);
+    tgt[22] = (tgt[22] + rng.range(-0.10, 0.10)).clamp(-3.2, 3.2);
+    tgt[23] = (tgt[23] + rng.range(-0.16, 0.16)).clamp(-3.2, 3.2);
+    tgt[24] = (tgt[24] + rng.range(-0.05, 0.05)).clamp(0.0, 1.2);
+    tgt[34] = (tgt[34] + rng.range(-0.05, 0.05)).clamp(0.12, 1.05);
 
     decode_road_prediction(&tgt)
 }
