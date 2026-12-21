@@ -1,0 +1,12 @@
+[package]
+name = "driftmaster-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "WebAssembly bridge exposing driftmaster-core vehicle dynamics, scaled circuits, and live setup tuning to browsers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+driftmaster-core = { path = "../driftmaster-core" }
+glam = "0.27"

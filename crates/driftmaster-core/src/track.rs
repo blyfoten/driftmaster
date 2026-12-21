@@ -159,6 +159,8 @@ pub struct MountainPeak {
 pub struct WorldTopology {
     pub archetype: TerrainArchetype,
     pub seed: u64,
+    /// World geometric scale (`1.0` = 1:1 full-scale rallycross, `0.15` = ~1:8 RC circuit).
+    pub scale: f32,
     pub snow_line_y: f32,
     pub tree_line_y: f32,
     pub ridge_amp: f32,
@@ -337,6 +339,7 @@ impl WorldTopology {
         Self {
             archetype,
             seed,
+            scale: 1.0,
             snow_line_y,
             tree_line_y,
             ridge_amp,
@@ -349,6 +352,32 @@ impl WorldTopology {
             noise_offset,
             peaks,
         }
+    }
+
+    /// Uniformly scales this world topology to a smaller circuit scale `s` (e.g. `0.15`
+    /// for a ~1:8 RC rallycross park) while preserving identical terrain slopes and shapes.
+    pub fn scaled(mut self, s: f32) -> Self {
+        let s = s.clamp(0.05, 4.0);
+        if (s - 1.0).abs() < 1e-6 {
+            return self;
+        }
+        self.scale *= s;
+        self.snow_line_y *= s;
+        self.tree_line_y *= s;
+        self.ridge_amp *= s;
+        self.ridge_freq /= s;
+        self.tilt_cap *= s;
+        self.base_amp *= s;
+        self.base_freq /= s;
+        self.floor_offset_y *= s;
+        self.noise_offset *= s;
+        for pk in &mut self.peaks {
+            pk.x *= s;
+            pk.z *= s;
+            pk.radius *= s;
+            pk.height *= s;
+        }
+        self
     }
 
     /// Smooth large-scale natural ground height of the mountain flank / rolling
@@ -375,14 +404,15 @@ impl WorldTopology {
     /// For `road_dist <= 19.0 m`, both mountain envelopes are strictly zero so this
     /// equals [`Self::valley_floor`] with zero discontinuity across the road shoulder.
     pub fn natural_terrain_height(&self, x: f32, z: f32, road_dist: f32) -> f32 {
+        let s = self.scale;
         let valley = self.valley_floor(x, z);
 
-        // Mountain range envelope: zero on/near the road (<= 19 m), rising smoothly
+        // Mountain range envelope: zero on/near the road (<= 19*s m), rising smoothly
         // outside the road runoff into towering surrounding ranges and crags.
-        let mtn_t = ((road_dist - 19.0) / 115.0).clamp(0.0, 1.0);
+        let mtn_t = ((road_dist - 19.0 * s) / (115.0 * s)).clamp(0.0, 1.0);
         let mtn_env = mtn_t * mtn_t * (3.0 - 2.0 * mtn_t);
 
-        let peak_clear = ((road_dist - 19.0) / 50.0).clamp(0.0, 1.0);
+        let peak_clear = ((road_dist - 19.0 * s) / (50.0 * s)).clamp(0.0, 1.0);
         let peak_env = peak_clear * peak_clear * (3.0 - 2.0 * peak_clear);
 
         if mtn_env <= 1e-5 && peak_env <= 1e-5 {
@@ -429,7 +459,7 @@ impl WorldTopology {
     /// nearest road distance `road_dist`, road half-width `half_w`, and nearest
     /// road elevation `road_y`.
     ///
-    /// Sinks gently beneath the tarmac ribbon (`road_dist < half_w + 1.5`) so the
+    /// Sinks gently beneath the tarmac ribbon (`road_dist < half_w + 1.5*s`) so the
     /// terrain mesh never z-fights through the asphalt, then matches
     /// [`Self::natural_terrain_height`] (and thus vehicle physics) 100% identically
     /// everywhere off-road!
@@ -441,10 +471,11 @@ impl WorldTopology {
         road_y: f32,
         half_w: f32,
     ) -> f32 {
+        let s = self.scale;
         let natural_y = self.natural_terrain_height(x, z, road_dist);
-        let road_bed = road_y - 0.42;
-        let inner = half_w + 1.5;
-        let outer = half_w + SHOULDER + 1.5;
+        let road_bed = road_y - 0.42 * s;
+        let inner = half_w + 1.5 * s;
+        let outer = half_w + (SHOULDER + 1.5) * s;
         if road_dist <= inner {
             road_bed
         } else if road_dist < outer {
@@ -532,6 +563,11 @@ pub struct TrackPoint {
 #[derive(Clone)]
 pub struct Track {
     nodes: Vec<TrackNode>,
+    /// Geometric scale relative to 1:1 full-scale rallycross (`1.0` = 1:1, `0.15` = ~1:8 RC).
+    scale: f32,
+    cell: f32,
+    query_margin: f32,
+    shoulder: f32,
     min_x: f32,
     min_z: f32,
     nx: usize,
@@ -562,42 +598,42 @@ impl Default for Track {
 }
 
 impl Track {
-    /// Samples a closed control loop into a spline and buckets it for querying.
-    /// Any waypoint loop works, which is what makes randomised layouts possible
-    /// without the solver knowing anything about it.
-    pub fn from_waypoints(waypoints: &[Waypoint]) -> Self {
-        let nodes = generate_track_spline(waypoints);
+    fn build_spatial_index(
+        nodes: &[TrackNode],
+        cell: f32,
+        query_margin: f32,
+    ) -> (f32, f32, usize, usize, Vec<Vec<u32>>) {
         let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
         let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
-        for n in &nodes {
+        for n in nodes {
             min_x = min_x.min(n.pos.x);
             max_x = max_x.max(n.pos.x);
             min_z = min_z.min(n.pos.z);
             max_z = max_z.max(n.pos.z);
         }
-        let pad = QUERY_MARGIN + CELL;
+        let pad = query_margin + cell;
         min_x -= pad;
         min_z -= pad;
         max_x += pad;
         max_z += pad;
 
-        let nx = (((max_x - min_x) / CELL).ceil() as usize).max(1);
-        let nz = (((max_z - min_z) / CELL).ceil() as usize).max(1);
+        let nx = (((max_x - min_x) / cell).ceil() as usize).max(1);
+        let nz = (((max_z - min_z) / cell).ceil() as usize).max(1);
         let mut buckets = vec![Vec::<u32>::new(); nx * nz];
 
         let count = nodes.len();
         for i in 0..count {
             let a = nodes[i].pos;
             let b = nodes[(i + 1) % count].pos;
-            let lo_x = a.x.min(b.x) - QUERY_MARGIN;
-            let hi_x = a.x.max(b.x) + QUERY_MARGIN;
-            let lo_z = a.z.min(b.z) - QUERY_MARGIN;
-            let hi_z = a.z.max(b.z) + QUERY_MARGIN;
+            let lo_x = a.x.min(b.x) - query_margin;
+            let hi_x = a.x.max(b.x) + query_margin;
+            let lo_z = a.z.min(b.z) - query_margin;
+            let hi_z = a.z.max(b.z) + query_margin;
 
-            let cx0 = (((lo_x - min_x) / CELL).floor().max(0.0) as usize).min(nx - 1);
-            let cx1 = (((hi_x - min_x) / CELL).floor().max(0.0) as usize).min(nx - 1);
-            let cz0 = (((lo_z - min_z) / CELL).floor().max(0.0) as usize).min(nz - 1);
-            let cz1 = (((hi_z - min_z) / CELL).floor().max(0.0) as usize).min(nz - 1);
+            let cx0 = (((lo_x - min_x) / cell).floor().max(0.0) as usize).min(nx - 1);
+            let cx1 = (((hi_x - min_x) / cell).floor().max(0.0) as usize).min(nx - 1);
+            let cz0 = (((lo_z - min_z) / cell).floor().max(0.0) as usize).min(nz - 1);
+            let cz1 = (((hi_z - min_z) / cell).floor().max(0.0) as usize).min(nz - 1);
 
             for cz in cz0..=cz1 {
                 for cx in cx0..=cx1 {
@@ -605,6 +641,17 @@ impl Track {
                 }
             }
         }
+        (min_x, min_z, nx, nz, buckets)
+    }
+
+    /// Samples a closed control loop into a spline and buckets it for querying.
+    /// Any waypoint loop works, which is what makes randomised layouts possible
+    /// without the solver knowing anything about it.
+    pub fn from_waypoints(waypoints: &[Waypoint]) -> Self {
+        let nodes = generate_track_spline(waypoints);
+        let (min_x, min_z, nx, nz, buckets) =
+            Self::build_spatial_index(&nodes, CELL, QUERY_MARGIN);
+        let count = nodes.len();
 
         // Arc length, tangents and signed curvature along the closed loop.
         // These are what a driving policy actually observes: how far round the
@@ -644,6 +691,10 @@ impl Track {
 
         let mut track = Track {
             nodes,
+            scale: 1.0,
+            cell: CELL,
+            query_margin: QUERY_MARGIN,
+            shoulder: SHOULDER,
             min_x,
             min_z,
             nx,
@@ -659,6 +710,50 @@ impl Track {
         let b = track.bounds();
         track.topology = WorldTopology::generate_for_bounds(0, b, TerrainArchetype::AlpinePass);
         track
+    }
+
+    /// Geometric scale factor of this circuit (`1.0` for 1:1 full-scale rallycross,
+    /// `0.15` for ~1:8 RC rallycross tracks).
+    #[inline]
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Uniformly scales an entire circuit (centreline, road width, elevations,
+    /// curbs, micro-roughness, spatial index, and surrounding mountains) by `s`.
+    /// Preserves all corner shapes, hill grades, and surface sectors identically.
+    pub fn scaled(mut self, s: f32) -> Self {
+        let s = s.clamp(0.05, 4.0);
+        if (s - 1.0).abs() < 1e-6 {
+            return self;
+        }
+        self.scale *= s;
+        self.cell = CELL * self.scale;
+        self.query_margin = QUERY_MARGIN * self.scale;
+        self.shoulder = SHOULDER * self.scale;
+        for n in &mut self.nodes {
+            n.pos *= s;
+            n.width *= s;
+        }
+        for l in &mut self.seg_len {
+            *l *= s;
+        }
+        for cs in &mut self.cum_s {
+            *cs *= s;
+        }
+        self.length *= s;
+        for k in &mut self.curvature {
+            *k /= s;
+        }
+        self.topology = self.topology.scaled(s);
+        let (min_x, min_z, nx, nz, buckets) =
+            Self::build_spatial_index(&self.nodes, self.cell, self.query_margin);
+        self.min_x = min_x;
+        self.min_z = min_z;
+        self.nx = nx;
+        self.nz = nz;
+        self.buckets = buckets;
+        self
     }
 
     /// Surrounding mountain/valley topology for this circuit.
@@ -1024,8 +1119,8 @@ impl Track {
     }
 
     fn bucket(&self, x: f32, z: f32) -> Option<&[u32]> {
-        let cx = ((x - self.min_x) / CELL).floor();
-        let cz = ((z - self.min_z) / CELL).floor();
+        let cx = ((x - self.min_x) / self.cell).floor();
+        let cz = ((z - self.min_z) / self.cell).floor();
         if cx < 0.0 || cz < 0.0 {
             return None;
         }
@@ -1039,17 +1134,18 @@ impl Track {
     /// Exact distance, road elevation, road width, and surface of the closest point
     /// on the closed road centreline to `(x, z)`.
     ///
-    /// Uses the fast spatial bucket grid on/near the road (`dist <= 21 m`) and falls
+    /// Uses the fast spatial bucket grid on/near the road (`dist <= 21*s m`) and falls
     /// back seamlessly to an exact full-loop search when off-road, guaranteeing $C^0$
     /// continuity across the entire mountain world with zero hot-path overhead on-road.
     pub fn nearest_road_xz(&self, x: f32, z: f32) -> (f32, f32, f32, SurfaceType) {
+        let s = self.scale;
         let count = self.nodes.len();
         let mut min_dist_sq = f32::MAX;
         let mut best_y = 0.0_f32;
-        let mut track_w = 18.0_f32;
+        let mut track_w = 18.0 * s;
         let mut surface = SurfaceType::Asphalt;
 
-        // Fast path: bucket grid covers every segment within QUERY_MARGIN (22 m).
+        // Fast path: bucket grid covers every segment within `self.query_margin`.
         if let Some(bucket) = self.bucket(x, z) {
             for &seg in bucket {
                 let a = &self.nodes[seg as usize];
@@ -1057,7 +1153,7 @@ impl Track {
                 let vx = b.pos.x - a.pos.x;
                 let vz = b.pos.z - a.pos.z;
                 let len_sq = vx * vx + vz * vz;
-                if len_sq < 1e-6 {
+                if len_sq < 1e-8 {
                     continue;
                 }
                 let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
@@ -1074,9 +1170,9 @@ impl Track {
             }
         }
 
-        // If the closest hit is safely inside QUERY_MARGIN, no un-bucketed segment can be closer.
-        const SAFE_BUCKET_SQ: f32 = (QUERY_MARGIN - 0.5) * (QUERY_MARGIN - 0.5);
-        if min_dist_sq <= SAFE_BUCKET_SQ {
+        // If the closest hit is safely inside `query_margin`, no un-bucketed segment can be closer.
+        let safe_margin = self.query_margin - 0.5 * s;
+        if min_dist_sq <= safe_margin * safe_margin {
             return (min_dist_sq.sqrt(), best_y, track_w, surface);
         }
 
@@ -1096,9 +1192,9 @@ impl Track {
             }
             k += 4;
         }
-        // Any segment whose coarse anchor is within `(sqrt(coarse_best) + 28 m)` could
+        // Any segment whose coarse anchor is within `(sqrt(coarse_best) + 28*s m)` could
         // hold the true nearest point; typically only 1-2 coarse windows qualify!
-        let bound_r = coarse_best.sqrt() + 28.0;
+        let bound_r = coarse_best.sqrt() + 28.0 * s;
         let bound_sq = bound_r * bound_r;
         let mut k = 0usize;
         while k < count {
@@ -1113,7 +1209,7 @@ impl Track {
                     let vx = b.pos.x - a.pos.x;
                     let vz = b.pos.z - a.pos.z;
                     let len_sq = vx * vx + vz * vz;
-                    if len_sq < 1e-6 {
+                    if len_sq < 1e-8 {
                         continue;
                     }
                     let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
@@ -1138,11 +1234,12 @@ impl Track {
     /// Combined elevation + surface lookup used by the physics solver.
     ///
     /// On-road (`dist <= half_w`) returns exact road height and surface;
-    /// across the shoulder (`half_w..half_w + SHOULDER`) blends smoothly into the
-    /// valley floor; off-road (`dist > half_w + SHOULDER`) evaluates the **exact
+    /// across the shoulder (`half_w..half_w + self.shoulder`) blends smoothly into the
+    /// valley floor; off-road (`dist > half_w + self.shoulder`) evaluates the **exact
     /// same 3D mountain heightfield** (`WorldTopology::natural_terrain_height`)
     /// rendered by the terrain mesh, including snow physics above the snowline!
     pub fn query(&self, x: f32, z: f32) -> (f32, SurfaceType) {
+        let s = self.scale;
         let (dist, best_y, track_w, road_surface) = self.nearest_road_xz(x, z);
         let half_w = track_w * 0.5;
 
@@ -1150,12 +1247,12 @@ impl Track {
             return (best_y, road_surface);
         }
 
-        if dist <= half_w + SHOULDER {
-            let factor = (dist - half_w) / SHOULDER;
+        if dist <= half_w + self.shoulder {
+            let factor = (dist - half_w) / self.shoulder;
             let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
             let t_y = self.topology.natural_terrain_height(x, z, dist);
             let height = best_y * (1.0 - blend) + t_y * blend;
-            let surface = if dist > half_w + 3.5 {
+            let surface = if dist > half_w + 3.5 * s {
                 SurfaceType::Gravel
             } else {
                 road_surface
@@ -1164,7 +1261,7 @@ impl Track {
         }
 
         let height = self.topology.natural_terrain_height(x, z, dist);
-        let surface = if height >= self.topology.snow_line_y - 3.0 {
+        let surface = if height >= self.topology.snow_line_y - 3.0 * s {
             SurfaceType::SnowIce
         } else {
             SurfaceType::Gravel
@@ -1179,7 +1276,7 @@ impl Track {
         let count = self.nodes.len();
         let mut min_dist_sq = f32::MAX;
         let mut best_y = 0.0_f32;
-        let mut track_w = 18.0_f32;
+        let mut track_w = 18.0 * self.scale;
 
         if let Some(bucket) = self.bucket(x, z) {
             for &seg in bucket {
@@ -1188,7 +1285,7 @@ impl Track {
                 let vx = b.pos.x - a.pos.x;
                 let vz = b.pos.z - a.pos.z;
                 let len_sq = vx * vx + vz * vz;
-                if len_sq < 1e-6 {
+                if len_sq < 1e-8 {
                     continue;
                 }
                 let t = (((x - a.pos.x) * vx + (z - a.pos.z) * vz) / len_sq).clamp(0.0, 1.0);
@@ -1210,8 +1307,8 @@ impl Track {
         let half_w = track_w * 0.5;
         if dist <= half_w {
             best_y
-        } else if dist <= half_w + SHOULDER {
-            let factor = (dist - half_w) / SHOULDER;
+        } else if dist <= half_w + self.shoulder {
+            let factor = (dist - half_w) / self.shoulder;
             let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
             let v_y = self.topology.valley_floor(x, z);
             best_y * (1.0 - blend) + v_y * blend
@@ -1231,7 +1328,7 @@ impl Track {
     }
 
     /// Deterministic tyre-enveloped road micro-profile: beveled ribbed apex curbs
-    /// matching `render.rs` (`curb_w = 1.25 m`), plus surface-specific roughness
+    /// matching `render.rs` (`curb_w = 1.25 * s`), plus surface-specific roughness
     /// (subtle tarmac undulation, gravel washboard, snow ruts, rough off-road verges).
     #[inline]
     fn micro_profile_height(
@@ -1240,11 +1337,14 @@ impl Track {
         dist: f32,
         half_w: f32,
         surface: SurfaceType,
+        s: f32,
     ) -> f32 {
-        // 1. Physical apex rumble curb (`dist` in `[half_w, half_w + 1.25]`),
-        //    tyre-enveloped to ~7.5 cm effective height + 1.4 cm periodic rumble ribs.
+        let sx = x / s;
+        let sz = z / s;
+        // 1. Physical apex rumble curb (`dist` in `[half_w, half_w + 1.25*s]`),
+        //    tyre-enveloped to ~7.5*s cm effective height + periodic rumble ribs.
         let mut curb_y = 0.0_f32;
-        let curb_w = 1.25_f32;
+        let curb_w = 1.25 * s;
         if dist > half_w && dist < half_w + curb_w {
             let u = (dist - half_w) / curb_w; // 0..1 across curb
             let env = if u < 0.22 {
@@ -1256,34 +1356,34 @@ impl Track {
             } else {
                 1.0
             };
-            // Sawtooth/ribbed rumble strips (~1.6 m spacing)
-            let rib = 0.5 + 0.5 * ((x * 2.7 + z * 2.9).sin() * (x * 1.9 - z * 2.1).cos());
-            curb_y = env * (0.062 + 0.018 * rib);
+            // Sawtooth/ribbed rumble strips (~1.6*s m spacing)
+            let rib = 0.5 + 0.5 * ((sx * 2.7 + sz * 2.9).sin() * (sx * 1.9 - sz * 2.1).cos());
+            curb_y = env * (0.062 + 0.018 * rib) * s;
         }
 
-        // 2. Surface micro-roughness (cm-scale; works the dampers without moving macro mesh)
+        // 2. Surface micro-roughness (works the dampers proportionally at both 1:1 and 1:8 scale)
         let off_road = dist > half_w + curb_w;
         let rough = if off_road {
-            let a = (x * 0.85 + z * 0.72).sin() * (x * 0.41 - z * 0.93).cos();
-            let b = (x * 2.1 - z * 1.85).sin() * 0.45;
-            (a + b) * 0.032
+            let a = (sx * 0.85 + sz * 0.72).sin() * (sx * 0.41 - sz * 0.93).cos();
+            let b = (sx * 2.1 - sz * 1.85).sin() * 0.45;
+            (a + b) * 0.032 * s
         } else {
             match surface {
                 SurfaceType::Asphalt => {
-                    // Subtle tarmac undulation (±4 mm)
-                    ((x * 0.37 + z * 0.43).sin() * (x * 0.19 - z * 0.29).cos()) * 0.004
+                    // Subtle tarmac undulation (±4*s mm)
+                    ((sx * 0.37 + sz * 0.43).sin() * (sx * 0.19 - sz * 0.29).cos()) * 0.004 * s
                 }
                 SurfaceType::Gravel => {
-                    // Rally gravel washboard corrugations & stones (±2.2 cm)
-                    let w1 = (x * 1.45 + z * 1.32).sin() * (x * 0.68 - z * 0.91).cos();
-                    let w2 = (x * 3.1 - z * 2.8).sin() * 0.42;
-                    (w1 + w2) * 0.017
+                    // Rally gravel washboard corrugations & stones (±2.2*s cm)
+                    let w1 = (sx * 1.45 + sz * 1.32).sin() * (sx * 0.68 - sz * 0.91).cos();
+                    let w2 = (sx * 3.1 - sz * 2.8).sin() * 0.42;
+                    (w1 + w2) * 0.017 * s
                 }
                 SurfaceType::SnowIce => {
-                    // Packed snowy ruts & frost heave (±1.2 cm)
-                    let w1 = (x * 0.78 - z * 0.84).sin() * (x * 0.45 + z * 0.52).cos();
-                    let w2 = (x * 1.95 + z * 1.75).sin() * 0.35;
-                    (w1 + w2) * 0.010
+                    // Packed snowy ruts & frost heave (±1.2*s cm)
+                    let w1 = (sx * 0.78 - sz * 0.84).sin() * (sx * 0.45 + sz * 0.52).cos();
+                    let w2 = (sx * 1.95 + sz * 1.75).sin() * 0.35;
+                    (w1 + w2) * 0.010 * s
                 }
             }
         };
@@ -1294,18 +1394,19 @@ impl Track {
     /// Detailed elevation + road-interaction query for physics (`sample_ground`).
     #[inline]
     fn query_physics_point(&self, x: f32, z: f32) -> (f32, SurfaceType, f32, f32, f32, bool) {
+        let s = self.scale;
         let (dist, best_y, track_w, road_surface) = self.nearest_road_xz(x, z);
         let half_w = track_w * 0.5;
-        let curb_w = 1.25_f32;
+        let curb_w = 1.25 * s;
 
         let (macro_h, surface) = if dist <= half_w {
             (best_y, road_surface)
-        } else if dist <= half_w + SHOULDER {
-            let factor = (dist - half_w) / SHOULDER;
+        } else if dist <= half_w + self.shoulder {
+            let factor = (dist - half_w) / self.shoulder;
             let blend = 0.5 * (1.0 - (factor * std::f32::consts::PI).cos());
             let t_y = self.topology.natural_terrain_height(x, z, dist);
             let h = best_y * (1.0 - blend) + t_y * blend;
-            let surf = if dist > half_w + 3.5 {
+            let surf = if dist > half_w + 3.5 * s {
                 SurfaceType::Gravel
             } else {
                 road_surface
@@ -1313,7 +1414,7 @@ impl Track {
             (h, surf)
         } else {
             let h = self.topology.natural_terrain_height(x, z, dist);
-            let surf = if h >= self.topology.snow_line_y - 3.0 {
+            let surf = if h >= self.topology.snow_line_y - 3.0 * s {
                 SurfaceType::SnowIce
             } else {
                 SurfaceType::Gravel
@@ -1321,8 +1422,8 @@ impl Track {
             (h, surf)
         };
 
-        let micro = Self::micro_profile_height(x, z, dist, half_w, surface);
-        let on_curb = dist > half_w - 0.08 && dist < half_w + curb_w;
+        let micro = Self::micro_profile_height(x, z, dist, half_w, surface, s);
+        let on_curb = dist > half_w - 0.08 * s && dist < half_w + curb_w;
 
         let (grip_mul, rolling_drag_mul, loose_depth) = if dist <= half_w {
             let loose = match surface {
@@ -1336,7 +1437,7 @@ impl Track {
             (0.89, 1.25, 0.08)
         } else {
             // Soft off-road grass/dirt verge or deep alpine snowbank
-            let depth_t = ((dist - (half_w + curb_w)) / 4.0).clamp(0.0, 1.0);
+            let depth_t = ((dist - (half_w + curb_w)) / (4.0 * s)).clamp(0.0, 1.0);
             if surface == SurfaceType::SnowIce {
                 (
                     1.0 - 0.24 * depth_t,
@@ -1359,15 +1460,15 @@ impl Track {
     /// properties at a contact patch. The normal comes from central differences,
     /// letting the car feel banking, crests, rumble curbs, and gravel washboard.
     pub fn sample_ground(&self, x: f32, z: f32) -> GroundSample {
-        const D: f32 = 0.45;
+        let d = 0.45 * self.scale;
         let (height, surface, grip_mul, rolling_drag_mul, loose_depth, on_curb) =
             self.query_physics_point(x, z);
-        let hx_p = self.query_physics_point(x + D, z).0;
-        let hx_m = self.query_physics_point(x - D, z).0;
-        let hz_p = self.query_physics_point(x, z + D).0;
-        let hz_m = self.query_physics_point(x, z - D).0;
-        let dhdx = (hx_p - hx_m) / (2.0 * D);
-        let dhdz = (hz_p - hz_m) / (2.0 * D);
+        let hx_p = self.query_physics_point(x + d, z).0;
+        let hx_m = self.query_physics_point(x - d, z).0;
+        let hz_p = self.query_physics_point(x, z + d).0;
+        let hz_m = self.query_physics_point(x, z - d).0;
+        let dhdx = (hx_p - hx_m) / (2.0 * d);
+        let dhdz = (hz_p - hz_m) / (2.0 * d);
         GroundSample {
             height,
             normal: Vec3::new(-dhdx, 1.0, -dhdz).normalize(),
@@ -1907,6 +2008,46 @@ lap length   : {:.1} m over {count} nodes", track.length());
         assert!(
             max_car_y > sy + 4.0,
             "driving off-road into mountains should physically climb the slope (start={sy:.1}m, max={max_car_y:.1}m)"
+        );
+    }
+
+    #[test]
+    fn scaled_rc_track_matches_physics_and_curbs_proportionally() {
+        let full = Track::default();
+        let rc = Track::default().scaled(0.15);
+        assert!((rc.scale() - 0.15).abs() < 1e-6);
+        assert!(
+            (rc.length() - full.length() * 0.15).abs() < 0.05,
+            "RC track length {:.2} vs {:.2}",
+            rc.length(),
+            full.length() * 0.15
+        );
+        let p0 = rc.at_s(0.0);
+        assert!((p0.width - 2.70).abs() < 0.05, "RC width {:.2}m", p0.width);
+
+        // Scaled curb sits cleanly at half_w + ~0.08 m, and off-road mountain matches render mesh
+        let g_mid = rc.sample_ground(p0.pos.x, p0.pos.z);
+        let g_curb = rc.sample_ground(p0.pos.x + p0.width * 0.5 + 0.08, p0.pos.z);
+        assert!(!g_mid.on_curb && g_curb.on_curb, "RC curb not detected");
+        assert!(
+            g_curb.height > g_mid.height + 0.004 && g_curb.height < g_mid.height + 0.025,
+            "RC curb height out of scale: {:.4} vs {:.4}",
+            g_curb.height,
+            g_mid.height
+        );
+
+        let proc_rc = Track::generate(2).scaled(0.15);
+        let peak = proc_rc
+            .topology()
+            .peaks
+            .iter()
+            .max_by(|a, b| a.height.total_cmp(&b.height))
+            .unwrap();
+        let (phys_y, _) = proc_rc.query(peak.x, peak.z);
+        let (mesh_y, _, _) = proc_rc.render_terrain_sample(peak.x, peak.z);
+        assert!(
+            (phys_y - mesh_y).abs() < 1e-3,
+            "RC off-road physics ({phys_y:.3}) diverged from render mesh ({mesh_y:.3})"
         );
     }
 }

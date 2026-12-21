@@ -303,12 +303,57 @@ impl Wheel {
     }
 }
 
+/// Vehicle physical configuration preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VehiclePreset {
+    /// Full-scale 1,250 kg 4WD turbocharged WRC / Rallycross car.
+    #[default]
+    RallycrossFullScale,
+    /// 1:8 Traxxas Summit (56076-4) monster-trail RC car fitted with dual LiPo
+    /// packs + Jetson TX2 dev board + CSI camera + 6-DOF IMU payload (~6.6 kg).
+    TraxxasSummit,
+}
+
+impl VehiclePreset {
+    pub fn label(&self) -> &'static str {
+        match self {
+            VehiclePreset::RallycrossFullScale => "1:1 WRC Rallycross 2.0T",
+            VehiclePreset::TraxxasSummit => "1:8 Traxxas Summit (Jetson TX2)",
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        match self {
+            VehiclePreset::RallycrossFullScale => VehiclePreset::TraxxasSummit,
+            VehiclePreset::TraxxasSummit => VehiclePreset::RallycrossFullScale,
+        }
+    }
+
+    /// Recommended proportional circuit scale (`1.0` for full-size 1:1 WRC rallycross,
+    /// `0.15` ~ 1:7 / 1:8 RC rallycross track for the Traxxas Summit: 2.7 m wide, ~157 m lap).
+    pub fn track_scale(&self) -> f32 {
+        match self {
+            VehiclePreset::RallycrossFullScale => 1.0,
+            VehiclePreset::TraxxasSummit => 0.15,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Powertrain
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Powertrain {
+    /// True for electric brushless/VESC RC drivetrains (instant stall torque,
+    /// back-EMF falloff, no turbo boost or ICE clutch slip).
+    pub is_electric: bool,
+    /// Number of forward gears (6 for Rallycross, 2 for Traxxas Summit LO/HI).
+    pub num_gears: i32,
+    /// Traxxas Summit remote T-Lock axle differential lockers (open vs locked).
+    pub t_lock: bool,
+    /// Traxxas Summit 2-speed crawler low-range lock (`true` = LO 70.18:1, `false` = HI 25.34:1).
+    pub lock_low_gear: bool,
     /// -1 = reverse, 0 = neutral, 1..=top = forward.
     pub gear: i32,
     pub rpm: f32,
@@ -322,11 +367,11 @@ pub struct Powertrain {
     pub direction_dwell: f32,
     pub idle_rpm: f32,
     pub redline_rpm: f32,
-    /// Peak boosted torque (N m) at full boost pressure.
+    /// Peak boosted torque (N m) for ICE, or peak stall/base torque (N m) for electric.
     pub peak_torque: f32,
     pub peak_torque_rpm: f32,
     pub final_drive: f32,
-    /// index 0 = reverse magnitude, 1..=6 = forward gears.
+    /// index 0 = reverse magnitude, 1..=num_gears = forward gears.
     pub gear_ratios: [f32; 7],
     pub efficiency: f32,
     /// Centre differential torque split to the front axle.
@@ -345,6 +390,10 @@ pub struct Powertrain {
 impl Default for Powertrain {
     fn default() -> Self {
         Self {
+            is_electric: false,
+            num_gears: 6,
+            t_lock: false,
+            lock_low_gear: false,
             gear: 1,
             rpm: 950.0,
             boost_bar: 0.0,
@@ -371,25 +420,73 @@ impl Default for Powertrain {
 }
 
 impl Powertrain {
-    pub fn top_gear(&self) -> i32 {
-        (self.gear_ratios.len() - 1) as i32
+    /// 1:8 Traxxas Summit (56076-4) brushless VESC electric drivetrain (6S/2200kV class):
+    /// - Exact stock 2-speed transmission overall ratios: LO = 70.18:1, HI = 25.34:1
+    /// - Locked centre transfer case + silicone-damped open diffs / remote T-Lock axle lockers
+    /// - High-output brushless stall torque (`0.72 N·m`, ~16 N·m axle torque) that effortlessly
+    ///   breaks all 4 Canyon AT tires loose into donuts on dry asphalt and hits ~65 km/h in HI
+    pub fn traxxas_summit() -> Self {
+        Self {
+            is_electric: true,
+            num_gears: 2,
+            t_lock: false,
+            lock_low_gear: false,
+            gear: 2, // Default to HI (25.34:1) for bashing/rally; press [G] for LO crawler
+            rpm: 0.0,
+            boost_bar: 0.0,
+            max_boost_bar: 0.0,
+            shift_timer: 0.0,
+            direction_dwell: 0.0,
+            idle_rpm: 0.0,
+            redline_rpm: 53_500.0,
+            peak_torque: 0.72,
+            peak_torque_rpm: 18_000.0,
+            final_drive: 1.0,
+            // [Reverse (HI), Gear 1 = LO 70.18:1, Gear 2 = HI 25.34:1, ...]
+            gear_ratios: [25.34, 70.18, 25.34, 0.0, 0.0, 0.0, 0.0],
+            efficiency: 0.88,
+            front_bias: 0.42,
+            // Heavy Traxxas silicone diff fluid when T-Lock is OPEN (still lets outer wheels
+            // differentiate cleanly, yet drives hard enough to rip donuts on full throttle)
+            lsd_axle: 0.65,
+            lsd_axle_max: 2.2,
+            lsd_preload: 0.30,
+            lsd_power_ramp: 0.18,
+            lsd_coast_ramp: 0.08,
+            // Rigid locked centre transfer case
+            lsd_centre: 14.0,
+            lsd_centre_max: 42.0,
+        }
     }
 
-    /// Signed overall ratio from the engine to the wheels.
+    pub fn top_gear(&self) -> i32 {
+        self.num_gears.clamp(1, (self.gear_ratios.len() - 1) as i32)
+    }
+
+    /// Signed overall ratio from the engine/motor to the wheels.
     pub fn total_ratio(&self) -> f32 {
         match self.gear {
             -1 => -self.gear_ratios[0] * self.final_drive,
-            g if g >= 1 && (g as usize) < self.gear_ratios.len() => {
-                self.gear_ratios[g as usize] * self.final_drive
-            }
+            g if g >= 1 && g <= self.top_gear() => self.gear_ratios[g as usize] * self.final_drive,
             _ => 0.0,
         }
     }
 
-    /// Turbocharged rallycross torque curve: off-boost NA base arch (~68% of peak)
-    /// rising smoothly to full `peak_torque` as manifold boost spools to `max_boost_bar`,
-    /// with a hard fuel cut past redline.
+    /// Torque curve at the crank/motor shaft:
+    /// - Electric (`is_electric`): full peak torque from 0 rpm up to base speed, then
+    ///   smooth back-EMF rolloff to `redline_rpm`.
+    /// - Turbo ICE: off-boost NA arch rising to full `peak_torque` under manifold boost.
     pub fn engine_torque(&self, rpm: f32) -> f32 {
+        if self.is_electric {
+            let base_rpm = self.redline_rpm * 0.36;
+            if rpm <= base_rpm {
+                return self.peak_torque;
+            }
+            let frac = ((self.redline_rpm - rpm) / (self.redline_rpm - base_rpm).max(1.0))
+                .clamp(0.0, 1.0);
+            return (self.peak_torque * frac).max(0.0);
+        }
+
         let span = if rpm < self.peak_torque_rpm {
             (self.peak_torque_rpm - self.idle_rpm).max(1.0)
         } else {
@@ -403,12 +500,25 @@ impl Powertrain {
         (self.peak_torque * shape * boost_mul * limiter).max(0.0)
     }
 
-    /// Pumping / friction drag of a closed throttle, referred to the crank.
+    /// Pumping / friction drag (ICE) or brushless cogging + light ESC coasting drag (electric).
     fn engine_drag(&self, rpm: f32, throttle: f32) -> f32 {
-        (14.0 + 0.0075 * rpm) * (1.0 - throttle).clamp(0.0, 1.0)
+        if self.is_electric {
+            let speed_frac = (rpm / self.redline_rpm.max(1.0)).clamp(0.0, 1.0);
+            (0.014 + 0.042 * speed_frac) * (1.0 - throttle).clamp(0.0, 1.0)
+        } else {
+            (14.0 + 0.0075 * rpm) * (1.0 - throttle).clamp(0.0, 1.0)
+        }
     }
 
     pub fn gear_label(&self) -> String {
+        if self.is_electric {
+            return match self.gear {
+                -1 => "R".to_string(),
+                0 => "N".to_string(),
+                1 => "LO".to_string(),
+                _ => "HI".to_string(),
+            };
+        }
         match self.gear {
             -1 => "R".to_string(),
             0 => "N".to_string(),
@@ -423,6 +533,7 @@ impl Powertrain {
 
 #[derive(Debug)]
 pub struct Vehicle {
+    pub preset: VehiclePreset,
     pub mass: f32,
     /// Principal moments of inertia: (pitch about X, yaw about Y, roll about Z).
     pub inertia: Vec3,
@@ -448,6 +559,12 @@ pub struct Vehicle {
 
     pub arb_front: f32,
     pub arb_rear: f32,
+    /// Kinematic roll-center height as a fraction of CG height (`0.0` = ground plane,
+    /// `0.5` = halfway up to CG). Shortens sprung-body roll moment arm while transferring
+    /// the balancing geometric load directly through the suspension links.
+    pub roll_center_height: f32,
+    /// User-tunable tyre compound grip multiplier (`1.0` = stock preset compound).
+    pub tire_grip_mul: f32,
 
     /// Cd * A (m^2).
     pub drag_area: f32,
@@ -457,6 +574,18 @@ pub struct Vehicle {
 
     pub wheelbase: f32,
     pub track_width: f32,
+
+    // --- Scale-dependent tyre, damper, chassis & steering rack parameters ---
+    pub relax_lon: f32,
+    pub relax_lat: f32,
+    pub relax_floor: f32,
+    pub damper_knee: f32,
+    /// Half-extents `(half_w, floor_depth_below_cg, half_l)` for chassis/bumper terrain contact.
+    pub chassis_half_extents: Vec3,
+    pub max_steer_lock: f32,
+    pub steer_rate: f32,
+    pub steer_return_rate: f32,
+    pub steer_speed_ref: f32,
 
     /// Left-over frame time for the fixed-step integrator.
     pub accumulator: f32,
@@ -469,6 +598,13 @@ impl Default for Vehicle {
 }
 
 impl Vehicle {
+    pub fn for_preset(preset: VehiclePreset) -> Self {
+        match preset {
+            VehiclePreset::RallycrossFullScale => Self::rally_default(),
+            VehiclePreset::TraxxasSummit => Self::traxxas_summit(),
+        }
+    }
+
     pub fn rally_default() -> Self {
         // Mount points. +X is the left side (X = up x forward in this frame).
         // Authentic front-engined 4WD rallycross balance: 53.6% front / 46.4% rear
@@ -492,6 +628,7 @@ impl Vehicle {
         );
 
         Self {
+            preset: VehiclePreset::RallycrossFullScale,
             mass,
             inertia,
             velocity: Vec3::ZERO,
@@ -508,13 +645,321 @@ impl Vehicle {
             handbrake_torque: 4_800.0,
             arb_front: 12_500.0,
             arb_rear: 15_500.0,
+            roll_center_height: 0.0,
+            tire_grip_mul: 1.0,
             drag_area: 0.90,
             lift_area: 0.72,
             aero_balance: 0.43,
             wheelbase: 2.76,
             track_width: 2.00,
+            relax_lon: RELAX_LON,
+            relax_lat: RELAX_LAT,
+            relax_floor: RELAX_FLOOR,
+            damper_knee: 0.28,
+            chassis_half_extents: Vec3::new(0.92, 0.28, 2.05),
+            max_steer_lock: MAX_STEER_LOCK,
+            steer_rate: STEER_RATE,
+            steer_return_rate: STEER_RETURN_RATE,
+            steer_speed_ref: 26.0,
             accumulator: 0.0,
         }
+    }
+
+    /// 1:8 Traxxas Summit (Model 56076-4) monster-trail RC car carrying dual LiPo
+    /// batteries + Jetson TX2 dev board + CSI camera + 6-DOF IMU payload (~6.6 kg).
+    ///
+    /// Verified real-world dimensions & drivetrain:
+    /// - Wheelbase: `0.377 m` (377 mm)
+    /// - Overall width: `0.471 m` (471 mm) over `3.8"` (96.5 mm) wide Canyon AT tires ->
+    ///   true tire-centre track width `0.374 m` (`half_t = 0.187 m`)
+    /// - 7.1" x 3.8" Canyon AT soft off-road tires (`radius = 0.090 m`)
+    /// - Long-travel inboard GTR rocker suspension (`112 mm` travel, plush zero-ARB damping)
+    /// - High-output brushless VESC drivetrain (~65 km/h HI), 2-speed `LO (70.18:1)` / `HI (25.34:1)`
+    /// - Locked centre transfer case + silicone open diffs / remote T-Lock axle lockers
+    /// - Dual 2075 waterproof steering servos (`6.2 rad/s` rack slew)
+    pub fn traxxas_summit() -> Self {
+        let make_summit_wheel = |local_mount: Vec3, is_front: bool| -> Wheel {
+            // Plush long-travel Traxxas GTR inboard pushrod suspension (~112 mm travel):
+            // firmer rear springs tame brushless launch squat while plush zero-ARB roll
+            // stiffness lets the tall chassis heel dramatically onto two wheels on dry tarmac!
+            let (spring, bump, rebound) = if is_front {
+                (350.0, 19.0, 27.0)
+            } else {
+                (540.0, 27.0, 38.0)
+            };
+            let static_camber = if is_front { -0.022 } else { -0.014 };
+            Wheel {
+                local_mount,
+                radius: 0.090,
+                rest_length: 0.118,
+                travel: 0.112,
+                spring,
+                bump_damping: bump,
+                rebound_damping: rebound,
+                // 0.0022 wheel/tire + ~0.0058 reflected brushless rotor & gearbox inertia
+                inertia: 0.0080,
+                is_front,
+                is_left: local_mount.x > 0.0,
+                compression: 0.0,
+                spin: 0.0,
+                angular_rotation: 0.0,
+                steer: 0.0,
+                load: 0.0,
+                grounded: false,
+                defl_lon: 0.0,
+                defl_lat: 0.0,
+                slip_ratio: 0.0,
+                slip_angle: 0.0,
+                force_lon: 0.0,
+                force_lat: 0.0,
+                camber: static_camber,
+                temp_c: 45.0,
+                on_curb: false,
+            }
+        };
+
+        // 54.5% front / 45.5% rear (dual servos + front bulkhead + slightly forward TX2 mount)
+        // with true 374 mm tire-centre track (`half_t = 0.187 m`, 471 mm outer width over 3.8" tires):
+        // launches straight to ~65 km/h without flipping, rips open-diff donuts on command, and
+        // heels heavily onto two wheels right to the edge of rolling over on dry asphalt!
+        let half_t = 0.187;
+        let wheels = [
+            make_summit_wheel(Vec3::new(half_t, 0.036, 0.171), true),   // FL
+            make_summit_wheel(Vec3::new(-half_t, 0.036, 0.171), true),  // FR
+            make_summit_wheel(Vec3::new(half_t, 0.036, -0.206), false), // RL
+            make_summit_wheel(Vec3::new(-half_t, 0.036, -0.206), false), // RR
+        ];
+
+        // 4.98 kg dry + ~0.85 kg dual LiPo + ~0.77 kg Jetson TX2/carrier/CSI/IMU rig
+        let mass = 6.6;
+        let (w, h, l) = (0.471_f32, 0.300_f32, 0.563_f32);
+        let inertia = Vec3::new(
+            (mass / 12.0) * (h * h + l * l) * 1.10, // pitch (about X)
+            (mass / 12.0) * (w * w + l * l) * 1.10, // yaw   (about Y)
+            (mass / 12.0) * (w * w + h * h) * 1.10, // roll  (about Z)
+        );
+
+        Self {
+            preset: VehiclePreset::TraxxasSummit,
+            mass,
+            inertia,
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            linear_accel: Vec3::ZERO,
+            steering_angle: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: false,
+            wheels,
+            powertrain: Powertrain::traxxas_summit(),
+            brake_torque: 26.0,
+            brake_bias: 0.55,
+            handbrake_torque: 14.0,
+            // Stock Traxxas Summit has NO anti-roll bars — plush independent travel gives
+            // dramatic lean and inside-wheel lift on dry asphalt!
+            arb_front: 0.0,
+            arb_rear: 0.0,
+            roll_center_height: 0.0,
+            tire_grip_mul: 1.0,
+            drag_area: 0.092,
+            lift_area: 0.010,
+            aero_balance: 0.45,
+            wheelbase: 0.377,
+            track_width: 0.374,
+            relax_lon: 0.065,
+            relax_lat: 0.115,
+            relax_floor: 0.25,
+            damper_knee: 0.15,
+            chassis_half_extents: Vec3::new(0.18, 0.055, 0.27),
+            max_steer_lock: 0.62,
+            steer_rate: 6.2,
+            steer_return_rate: 7.5,
+            steer_speed_ref: 22.0,
+            accumulator: 0.0,
+        }
+    }
+}
+
+/// Live-tunable vehicle chassis, suspension, and drivetrain setup parameters
+/// exposed by the interactive in-game Vehicle Setup Editor (`[V]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleSetup {
+    /// Shift of vehicle CG height relative to stock preset (metres; positive = higher CG).
+    pub cg_height_offset_m: f32,
+    /// Static front weight distribution percentage (`35.0..=65.0`).
+    pub weight_front_pct: f32,
+    /// Kinematic roll-center height as a percentage of CG height (`0.0..=85.0`).
+    pub roll_center_pct: f32,
+    /// Ground clearance / suspension ride-height offset relative to stock (metres).
+    pub ride_height_offset_m: f32,
+    /// Suspension spring & proportional damper stiffness multiplier (`0.40..=2.20`).
+    pub spring_scale: f32,
+    /// Anti-roll bar stiffness multiplier (`0.0..=2.50`; on stock-zero Summit, maps to `0..125 N/m`).
+    pub arb_scale: f32,
+    /// Front/rear drivetrain torque split (`0.0` = pure RWD, `50.0` = 50/50 4WD, `100.0` = pure FWD).
+    pub front_power_pct: f32,
+    /// Motor / engine peak torque & power multiplier (`0.40..=1.80`).
+    pub power_scale: f32,
+    /// Tyre compound peak friction multiplier (`0.50..=1.50`).
+    pub tire_grip_mul: f32,
+    /// Front brake bias percentage (`30.0..=80.0`).
+    pub brake_bias_pct: f32,
+}
+
+impl VehicleSetup {
+    pub fn default_for(preset: VehiclePreset) -> Self {
+        let base = Vehicle::for_preset(preset);
+        let z_f = base.wheels[0].local_mount.z;
+        let z_r = -base.wheels[2].local_mount.z;
+        let weight_front_pct = (z_r / (z_f + z_r).max(1e-3)) * 100.0;
+        Self {
+            cg_height_offset_m: 0.0,
+            weight_front_pct: weight_front_pct.round(),
+            roll_center_pct: base.roll_center_height * 100.0,
+            ride_height_offset_m: 0.0,
+            spring_scale: 1.0,
+            arb_scale: if base.arb_front > 0.0 { 1.0 } else { 0.0 },
+            front_power_pct: (base.powertrain.front_bias * 100.0).round(),
+            power_scale: 1.0,
+            tire_grip_mul: base.tire_grip_mul,
+            brake_bias_pct: (base.brake_bias * 100.0).round(),
+        }
+    }
+}
+
+impl Vehicle {
+    /// Applies a [`VehicleSetup`] live onto this vehicle from its clean preset baseline
+    /// while preserving velocity, rotation, gear, RPM, and wheel spin states.
+    pub fn apply_setup(&mut self, setup: &VehicleSetup) {
+        let base = Vehicle::for_preset(self.preset);
+        let is_rc = self.preset == VehiclePreset::TraxxasSummit;
+
+        // 1. CG height & F/R weight distribution (preserve exact wheelbase)
+        let cg_lim = if is_rc { 0.045 } else { 0.25 };
+        let cg_off = setup.cg_height_offset_m.clamp(-cg_lim, cg_lim);
+        let wf = (setup.weight_front_pct / 100.0).clamp(0.35, 0.65);
+        let z_f = base.wheelbase * (1.0 - wf);
+        let z_r = -base.wheelbase * wf;
+
+        // 2. Ground clearance / suspension ride height & spring/damper stiffness
+        let ride_lim_lo = if is_rc { -0.036 } else { -0.14 };
+        let ride_lim_hi = if is_rc { 0.050 } else { 0.20 };
+        let ride_off = setup.ride_height_offset_m.clamp(ride_lim_lo, ride_lim_hi);
+        let sp_scale = setup.spring_scale.clamp(0.40, 2.20);
+        // Scale damping by sqrt(spring_scale) so critical damping ratio zeta stays realistic!
+        let damp_scale = sp_scale.sqrt();
+
+        for i in 0..4 {
+            let bw = base.wheels[i];
+            let w = &mut self.wheels[i];
+            // Raising CG lowers the wheel mounts relative to the CG origin
+            w.local_mount.y = bw.local_mount.y - cg_off;
+            w.local_mount.z = if bw.is_front { z_f } else { z_r };
+            let min_rest = if is_rc { 0.055 } else { 0.22 };
+            w.rest_length = (bw.rest_length + ride_off).max(min_rest);
+            w.travel = (bw.travel + ride_off * 0.85).max(min_rest * 0.85);
+            w.spring = bw.spring * sp_scale;
+            w.bump_damping = bw.bump_damping * damp_scale;
+            w.rebound_damping = bw.rebound_damping * damp_scale;
+        }
+
+        // 3. Roll center & Anti-roll bars
+        self.roll_center_height = (setup.roll_center_pct / 100.0).clamp(0.0, 0.85);
+        let arb_s = setup.arb_scale.clamp(0.0, 2.50);
+        if base.arb_front > 0.0 || base.arb_rear > 0.0 {
+            self.arb_front = base.arb_front * arb_s;
+            self.arb_rear = base.arb_rear * arb_s;
+        } else {
+            // Optional aftermarket sway-bar kit for the Traxxas Summit (`0..2.5` -> `0..125 N/m`)
+            self.arb_front = 46.0 * arb_s;
+            self.arb_rear = 54.0 * arb_s;
+        }
+
+        // 4. Power distribution (F/R split + proportional centre-diff decoupling for pure RWD/FWD)
+        let fb = (setup.front_power_pct / 100.0).clamp(0.0, 1.0);
+        self.powertrain.front_bias = fb;
+        let awd_lock = (4.0 * fb * (1.0 - fb)).clamp(0.0, 1.0).powf(1.5);
+        self.powertrain.lsd_centre = base.powertrain.lsd_centre * awd_lock;
+        self.powertrain.lsd_centre_max = base.powertrain.lsd_centre_max * awd_lock;
+
+        // 5. Peak power, tyre compound grip, and brake bias
+        self.powertrain.peak_torque = base.powertrain.peak_torque * setup.power_scale.clamp(0.40, 1.80);
+        self.tire_grip_mul = setup.tire_grip_mul.clamp(0.50, 1.50);
+        self.brake_bias = (setup.brake_bias_pct / 100.0).clamp(0.30, 0.80);
+    }
+
+    /// Estimated static CG height above flat ground (m) for live setup readouts.
+    pub fn static_cg_height_m(&self) -> f32 {
+        let wf_load = self.static_axle_corner_load(true);
+        let wr_load = self.static_axle_corner_load(false);
+        let wf = &self.wheels[0];
+        let wr = &self.wheels[2];
+        let comp_f = (wf_load / wf.spring.max(1.0)).clamp(0.0, wf.travel);
+        let comp_r = (wr_load / wr.spring.max(1.0)).clamp(0.0, wr.travel);
+        let hf = wf.radius + (wf.rest_length - comp_f) - wf.local_mount.y;
+        let hr = wr.radius + (wr.rest_length - comp_r) - wr.local_mount.y;
+        0.5 * (hf + hr)
+    }
+
+    /// Estimated static chassis belly ground clearance (m) for live setup readouts.
+    pub fn static_ground_clearance_m(&self) -> f32 {
+        (self.static_cg_height_m() - self.chassis_half_extents.y).max(0.0)
+    }
+}
+
+impl Vehicle {
+    /// Recommended CG spawn height above road surface for this preset.
+    #[inline]
+    pub fn spawn_height(&self) -> f32 {
+        match self.preset {
+            VehiclePreset::RallycrossFullScale => 0.55,
+            VehiclePreset::TraxxasSummit => 0.18,
+        }
+    }
+
+    /// Onboard camera mount `(local_offset, downward_pitch_deg)` in chassis space.
+    #[inline]
+    pub fn camera_mount(&self) -> (Vec3, f32) {
+        match self.preset {
+            VehiclePreset::RallycrossFullScale => (Vec3::new(0.0, 1.06, 0.52), 6.0),
+            // Jetson TX2 CSI camera mounted atop the Traxxas Summit ExoCage (~0.37 m above ground)
+            VehiclePreset::TraxxasSummit => (Vec3::new(0.0, 0.21, 0.07), 5.0),
+        }
+    }
+
+    /// Chase camera `(back_distance, height, look_up_offset)` scaled to the vehicle size.
+    #[inline]
+    pub fn chase_camera_offsets(&self) -> (f32, f32, f32) {
+        match self.preset {
+            VehiclePreset::RallycrossFullScale => (7.5, 2.8, 0.8),
+            VehiclePreset::TraxxasSummit => (1.75, 0.72, 0.16),
+        }
+    }
+
+    /// Visual mesh scale for the chassis `.glb` relative to the 1:1 rally car mesh.
+    #[inline]
+    pub fn chassis_visual_scale(&self) -> Vec3 {
+        match self.preset {
+            VehiclePreset::RallycrossFullScale => Vec3::ONE,
+            // Wide chunky 1:8 monster-truck stance (0.47 m wide x 0.56 m long)
+            VehiclePreset::TraxxasSummit => Vec3::new(0.255, 0.255, 0.145),
+        }
+    }
+
+    /// Visual mesh scale for each wheel `.glb` relative to the 1:1 0.33 m rally wheel.
+    #[inline]
+    pub fn wheel_visual_scale(&self) -> Vec3 {
+        match self.preset {
+            VehiclePreset::RallycrossFullScale => Vec3::ONE,
+            // Fat 7.1" x 3.8" Canyon AT tires (r = 0.090 m, wide tread)
+            VehiclePreset::TraxxasSummit => Vec3::new(0.42, 0.273, 0.273),
+        }
+    }
+
+    /// Speed-sensitive road-wheel steering angle limit for this vehicle.
+    #[inline]
+    pub fn max_steer_for_speed(&self, speed_mps: f32) -> f32 {
+        self.max_steer_lock / (1.0 + (speed_mps / self.steer_speed_ref.max(1.0)).powf(1.5))
     }
 
     /// Static vertical load on one corner, used as the tyre load reference.
@@ -528,7 +973,7 @@ impl Vehicle {
     pub fn static_axle_corner_load(&self, is_front: bool) -> f32 {
         let z_f = self.wheels[0].local_mount.z.abs();
         let z_r = self.wheels[2].local_mount.z.abs();
-        let wb = (z_f + z_r).max(0.5);
+        let wb = (z_f + z_r).max(0.1);
         let front_frac = z_r / wb;
         let frac = if is_front { front_frac } else { 1.0 - front_frac };
         self.mass * GRAVITY * frac * 0.5
@@ -543,7 +988,11 @@ impl Vehicle {
         self.brake = 0.0;
         self.handbrake = false;
         self.accumulator = 0.0;
-        self.powertrain.gear = 1;
+        self.powertrain.gear = if self.powertrain.is_electric {
+            if self.powertrain.lock_low_gear { 1 } else { 2 }
+        } else {
+            1
+        };
         self.powertrain.rpm = self.powertrain.idle_rpm;
         self.powertrain.boost_bar = 0.0;
         self.powertrain.shift_timer = 0.0;
@@ -585,6 +1034,9 @@ pub struct ImuSensorData {
     pub brake: f32,
     pub handbrake: bool,
     pub steering_deg: f32,
+    pub boost_bar: f32,
+    pub preset: VehiclePreset,
+    pub t_lock: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +1086,7 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     // Forward / reverse selection. In reverse the pedals swap roles, matching
     // the "S = brake, then reverse" control scheme. The dwell means you have to
     // keep asking once you're stopped, so a hard stop stays a hard stop.
-    const REVERSE_DWELL: f32 = 0.40;
+    let reverse_dwell = if pt.is_electric { 0.25 } else { 0.40 };
     let wants_opposite = if pt.gear == -1 {
         car.throttle > 0.5 && v_fwd > -0.5
     } else {
@@ -642,10 +1094,19 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     };
     pt.direction_dwell = if wants_opposite { pt.direction_dwell + dt } else { 0.0 };
 
-    if pt.direction_dwell > REVERSE_DWELL && pt.shift_timer <= 0.0 {
-        pt.gear = if pt.gear == -1 { 1 } else { -1 };
-        pt.shift_timer = SHIFT_LOCKOUT;
+    if pt.direction_dwell > reverse_dwell && pt.shift_timer <= 0.0 {
+        pt.gear = if pt.gear == -1 {
+            if pt.is_electric && !pt.lock_low_gear { 2 } else { 1 }
+        } else {
+            -1
+        };
+        pt.shift_timer = if pt.is_electric { 0.12 } else { SHIFT_LOCKOUT };
         pt.direction_dwell = 0.0;
+    }
+
+    // Traxxas Summit 2-speed Hi/Lo live switch while driving forwards
+    if pt.is_electric && pt.gear >= 1 {
+        pt.gear = if pt.lock_low_gear { 1 } else { 2 };
     }
 
     let (throttle, brake) = if pt.gear == -1 {
@@ -664,55 +1125,70 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     };
     let shaft_rpm = mean_spin * total_ratio * 60.0 / (2.0 * PI);
 
-    // Auto clutch: fully locked once the driveline is spinning above idle,
-    // slipping (and holding the engine up at a launch speed) below that.
-    let lock = (shaft_rpm.abs() / (pt.idle_rpm * 1.45)).clamp(0.0, 1.0);
-    let launch_rpm = pt.idle_rpm + throttle * (pt.peak_torque_rpm * 0.85 - pt.idle_rpm);
-    let target_rpm =
-        (lock * shaft_rpm.abs() + (1.0 - lock) * launch_rpm).clamp(pt.idle_rpm, pt.redline_rpm + 300.0);
-    pt.rpm += (target_rpm - pt.rpm) * (1.0 - (-dt * 26.0).exp());
+    let clutch = if pt.is_electric {
+        // Direct-drive brushless RC motor: no ICE clutch or turbo boost; motor RPM
+        // follows shaft speed directly with fast electrical response.
+        let target_rpm = shaft_rpm.abs().clamp(0.0, pt.redline_rpm + 500.0);
+        pt.rpm += (target_rpm - pt.rpm) * (1.0 - (-dt * 45.0).exp());
+        pt.boost_bar = 0.0;
+        if pt.gear == 0 { 0.0 } else { 1.0 }
+    } else {
+        // Auto clutch: fully locked once the driveline is spinning above idle,
+        // slipping (and holding the engine up at a launch speed) below that.
+        let lock = (shaft_rpm.abs() / (pt.idle_rpm * 1.45)).clamp(0.0, 1.0);
+        let launch_rpm = pt.idle_rpm + throttle * (pt.peak_torque_rpm * 0.85 - pt.idle_rpm);
+        let target_rpm = (lock * shaft_rpm.abs() + (1.0 - lock) * launch_rpm)
+            .clamp(pt.idle_rpm, pt.redline_rpm + 300.0);
+        pt.rpm += (target_rpm - pt.rpm) * (1.0 - (-dt * 26.0).exp());
 
-    // Turbocharger spool & rally Anti-Lag System (ALS):
-    // Exhaust energy builds boost above ~2,100 rpm under throttle; on lift-off
-    // above 3,800 rpm, rally ALS keeps ~0.35 bar ready so corner exits surge crisply.
-    let rpm_spool = ((pt.rpm - 1900.0) / 2800.0).clamp(0.0, 1.0);
-    let als_floor = if pt.rpm > 3800.0 { 0.24 * pt.max_boost_bar } else { 0.0 };
-    let target_boost = (rpm_spool * throttle.powf(0.85) * pt.max_boost_bar).max(als_floor);
-    let boost_rate = if target_boost > pt.boost_bar { 5.2 } else { 7.8 };
-    pt.boost_bar += (target_boost - pt.boost_bar) * (1.0 - (-dt * boost_rate).exp());
-    pt.boost_bar = pt.boost_bar.clamp(0.0, pt.max_boost_bar);
+        // Turbocharger spool & rally Anti-Lag System (ALS):
+        // Exhaust energy builds boost above ~2,100 rpm under throttle; on lift-off
+        // above 3,800 rpm, rally ALS keeps ~0.35 bar ready so corner exits surge crisply.
+        let rpm_spool = ((pt.rpm - 1900.0) / 2800.0).clamp(0.0, 1.0);
+        let als_floor = if pt.rpm > 3800.0 { 0.24 * pt.max_boost_bar } else { 0.0 };
+        let target_boost = (rpm_spool * throttle.powf(0.85) * pt.max_boost_bar).max(als_floor);
+        let boost_rate = if target_boost > pt.boost_bar { 5.2 } else { 7.8 };
+        pt.boost_bar += (target_boost - pt.boost_bar) * (1.0 - (-dt * boost_rate).exp());
+        pt.boost_bar = pt.boost_bar.clamp(0.0, pt.max_boost_bar);
 
-    // Sequential rally gearbox: shift decisions run off *road* speed with real
-    // downshift over-rev protection (never money-shifting into a lower gear that
-    // would exceed 78% redline, even during deep sideways slides).
-    let road_rpm = (v_fwd.abs() / wheel_radius) * total_ratio.abs() * 60.0 / (2.0 * PI);
-    if pt.shift_timer <= 0.0 && pt.gear >= 1 {
-        if road_rpm > pt.redline_rpm * 0.93 && pt.gear < pt.top_gear() && throttle > 0.15 {
-            pt.gear += 1;
-            pt.shift_timer = SHIFT_LOCKOUT;
-        } else if road_rpm < 3300.0 && pt.gear > 1 {
-            let lower_ratio = pt.gear_ratios[(pt.gear - 1) as usize] * pt.final_drive;
-            let lower_rpm = (v_fwd.abs() / wheel_radius) * lower_ratio * 60.0 / (2.0 * PI);
-            let wheel_lower_rpm = mean_spin.abs() * lower_ratio * 60.0 / (2.0 * PI);
-            if lower_rpm < pt.redline_rpm * 0.78 && wheel_lower_rpm < pt.redline_rpm * 0.88 {
-                pt.gear -= 1;
+        // Sequential rally gearbox: shift decisions run off *road* speed with real
+        // downshift over-rev protection (never money-shifting into a lower gear that
+        // would exceed 78% redline, even during deep sideways slides).
+        let road_rpm = (v_fwd.abs() / wheel_radius) * total_ratio.abs() * 60.0 / (2.0 * PI);
+        if pt.shift_timer <= 0.0 && pt.gear >= 1 {
+            if road_rpm > pt.redline_rpm * 0.93 && pt.gear < pt.top_gear() && throttle > 0.15 {
+                pt.gear += 1;
                 pt.shift_timer = SHIFT_LOCKOUT;
-                // Rev-match throttle blip on downshift
-                pt.rpm = (pt.rpm + 650.0).min(pt.redline_rpm * 0.88);
+            } else if road_rpm < 3300.0 && pt.gear > 1 {
+                let lower_ratio = pt.gear_ratios[(pt.gear - 1) as usize] * pt.final_drive;
+                let lower_rpm = (v_fwd.abs() / wheel_radius) * lower_ratio * 60.0 / (2.0 * PI);
+                let wheel_lower_rpm = mean_spin.abs() * lower_ratio * 60.0 / (2.0 * PI);
+                if lower_rpm < pt.redline_rpm * 0.78 && wheel_lower_rpm < pt.redline_rpm * 0.88 {
+                    pt.gear -= 1;
+                    pt.shift_timer = SHIFT_LOCKOUT;
+                    // Rev-match throttle blip on downshift
+                    pt.rpm = (pt.rpm + 650.0).min(pt.redline_rpm * 0.88);
+                }
             }
         }
-    }
 
-    // Torque is cut only for the first part of the lockout; the rest is just a
-    // minimum time in gear.
-    let clutch = if pt.gear == 0 || pt.shift_timer > SHIFT_LOCKOUT - SHIFT_CUT {
-        0.0
-    } else {
-        lock.max(throttle.sqrt())
+        // Torque is cut only for the first part of the lockout; the rest is just a
+        // minimum time in gear.
+        if pt.gear == 0 || pt.shift_timer > SHIFT_LOCKOUT - SHIFT_CUT {
+            0.0
+        } else {
+            lock.max(throttle.sqrt())
+        }
     };
 
-    let crank_torque =
-        pt.engine_torque(pt.rpm) * throttle - pt.engine_drag(pt.rpm, throttle);
+    let drag_torque = if pt.is_electric {
+        // Electric motor cogging / ESC drag brake always opposes actual wheel spin
+        // (zero at standstill so a parked electric vehicle never creeps backwards!).
+        pt.engine_drag(pt.rpm, throttle) * (mean_spin * 2.5).tanh() * total_ratio.signum()
+    } else {
+        pt.engine_drag(pt.rpm, throttle)
+    };
+    let crank_torque = pt.engine_torque(pt.rpm) * throttle - drag_torque;
     let axle_torque = crank_torque * pt.total_ratio() * pt.efficiency * clutch;
 
     // Centre differential split + WRC hydraulic handbrake centre-diff decoupler!
@@ -729,30 +1205,50 @@ fn powertrain_step(car: &mut Vehicle, v_fwd: f32, dt: f32) -> ([f32; 4], [f32; 4
     drive[2] = rear_axle_t * 0.5;
     drive[3] = drive[2];
 
-    // 1.5-way plated mechanical + viscous LSDs inside each axle:
-    // Stronger lock under power (power_ramp) than under coast/braking (coast_ramp)
-    // so turn-in stays sharp off-throttle and 4WD traction hooks up hard on exit!
+    // 1.5-way plated mechanical + viscous LSDs inside each axle — OR Traxxas Summit
+    // remote T-Lock full-lock differentials when `pt.t_lock` is engaged!
+    let (lsd_k, lsd_max, lsd_pre) = if pt.is_electric && pt.t_lock {
+        (16.0, 26.0, 2.5)
+    } else {
+        (pt.lsd_axle, pt.lsd_axle_max, pt.lsd_preload)
+    };
+    let wheel_i = car.wheels[0].inertia;
     let front_ramp = if front_axle_t >= 0.0 { pt.lsd_power_ramp } else { pt.lsd_coast_ramp };
-    let front_cap = (pt.lsd_preload + front_ramp * front_axle_t.abs()).min(pt.lsd_axle_max);
+    let front_cap = (lsd_pre + front_ramp * front_axle_t.abs()).min(lsd_max);
     let front_dw = car.wheels[1].spin - car.wheels[0].spin;
-    let front_lock =
-        (front_dw * pt.lsd_axle + (front_dw * 3.0).tanh() * pt.lsd_preload).clamp(-front_cap, front_cap);
+    let mut front_lock =
+        (front_dw * lsd_k + (front_dw * 3.0).tanh() * lsd_pre).clamp(-front_cap, front_cap);
+    if pt.is_electric {
+        // Deadbeat stability bound for lightweight RC wheel inertia (`2 * T * dt / I <= 0.85 * |dw|`)
+        let max_db = 0.42 * wheel_i * front_dw.abs() / dt;
+        front_lock = front_lock.clamp(-max_db, max_db);
+    }
     drive[0] += front_lock;
     drive[1] -= front_lock;
 
     if !car.handbrake {
         let rear_ramp = if rear_axle_t >= 0.0 { pt.lsd_power_ramp } else { pt.lsd_coast_ramp };
-        let rear_cap = (pt.lsd_preload + rear_ramp * rear_axle_t.abs()).min(pt.lsd_axle_max);
+        let rear_cap = (lsd_pre + rear_ramp * rear_axle_t.abs()).min(lsd_max);
         let rear_dw = car.wheels[3].spin - car.wheels[2].spin;
-        let rear_lock =
-            (rear_dw * pt.lsd_axle + (rear_dw * 3.0).tanh() * pt.lsd_preload).clamp(-rear_cap, rear_cap);
+        let mut rear_lock =
+            (rear_dw * lsd_k + (rear_dw * 3.0).tanh() * lsd_pre).clamp(-rear_cap, rear_cap);
+        if pt.is_electric {
+            let max_db = 0.42 * wheel_i * rear_dw.abs() / dt;
+            rear_lock = rear_lock.clamp(-max_db, max_db);
+        }
         drive[2] += rear_lock;
         drive[3] -= rear_lock;
 
         let front_avg = 0.5 * (car.wheels[0].spin + car.wheels[1].spin);
         let rear_avg = 0.5 * (car.wheels[2].spin + car.wheels[3].spin);
-        let centre_lock =
-            ((rear_avg - front_avg) * pt.lsd_centre).clamp(-pt.lsd_centre_max, pt.lsd_centre_max);
+        let centre_dw = rear_avg - front_avg;
+        let mut centre_lock =
+            (centre_dw * pt.lsd_centre).clamp(-pt.lsd_centre_max, pt.lsd_centre_max);
+        if pt.is_electric {
+            // `drive += ±0.5 * centre_lock` -> Δ(centre_dw) = (centre_lock / I) * dt
+            let max_db = 0.85 * wheel_i * centre_dw.abs() / dt;
+            centre_lock = centre_lock.clamp(-max_db, max_db);
+        }
         drive[0] += centre_lock * 0.5;
         drive[1] += centre_lock * 0.5;
         drive[2] -= centre_lock * 0.5;
@@ -800,13 +1296,13 @@ pub fn max_steer_angle(speed_mps: f32) -> f32 {
 /// inhabits exactly the vehicle a human does instead of writing the road-wheel
 /// angle directly and getting dynamics no driver could produce.
 pub fn apply_steer_input(car: &mut Vehicle, input: f32, dt: f32) {
-    let base_max = max_steer_angle(car.velocity.length());
+    let base_max = car.max_steer_for_speed(car.velocity.length());
     // When actively countersteering into a rally slide (`input` opposing rear slip
-    // angle), open additional steering lock up to `MAX_STEER_LOCK` so high-speed
+    // angle), open additional steering lock up to `car.max_steer_lock` so high-speed
     // drifts can be caught cleanly without sacrificing straight-ahead precision.
     let rear_slip = 0.5 * (car.wheels[2].slip_angle + car.wheels[3].slip_angle);
     let max_steer = if input * rear_slip < -0.02 {
-        (base_max + rear_slip.abs() * 0.75).min(MAX_STEER_LOCK)
+        (base_max + rear_slip.abs() * 0.75).min(car.max_steer_lock)
     } else {
         base_max
     };
@@ -814,25 +1310,24 @@ pub fn apply_steer_input(car: &mut Vehicle, input: f32, dt: f32) {
     let target = input.clamp(-1.0, 1.0) * max_steer;
     let returning =
         target.abs() < car.steering_angle.abs() || target * car.steering_angle < 0.0;
-    let rate = if returning { STEER_RETURN_RATE } else { STEER_RATE };
+    let rate = if returning { car.steer_return_rate } else { car.steer_rate };
     let delta = (target - car.steering_angle).clamp(-rate * dt, rate * dt);
     car.steering_angle = (car.steering_angle + delta).clamp(-max_steer, max_steer);
 }
 
-/// Two-stage digressive rally damper (Reiger / Ohlins valving):
+/// Two-stage digressive rally damper (Reiger / Ohlins / Traxxas GTR valving):
 /// firm low-speed damping for crisp roll/pitch control, blowing off to `0.42x`
-/// above `0.28 m/s` so curbs, gravel washboard and jump landings are absorbed
+/// above `knee` m/s so curbs, gravel washboard and jump landings are absorbed
 /// cleanly without pogo-sticking the chassis.
 #[inline]
-fn digressive_damper(vel: f32, c_bump: f32, c_rebound: f32) -> f32 {
-    const KNEE: f32 = 0.28;
+fn digressive_damper(vel: f32, c_bump: f32, c_rebound: f32, knee: f32) -> f32 {
     const HIGH_RATIO: f32 = 0.42;
     let c = if vel < 0.0 { c_bump } else { c_rebound };
     let av = vel.abs();
-    let mag = if av <= KNEE {
+    let mag = if av <= knee {
         av * c
     } else {
-        (KNEE + (av - KNEE) * HIGH_RATIO) * c
+        (knee + (av - knee) * HIGH_RATIO) * c
     };
     vel.signum() * mag
 }
@@ -884,6 +1379,9 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
 
     let arb_front = (car.wheels[0].compression - car.wheels[1].compression) * car.arb_front;
     let arb_rear = (car.wheels[2].compression - car.wheels[3].compression) * car.arb_rear;
+    let rc_frac = car.roll_center_height.clamp(0.0, 0.85);
+    let prev_lat_front = car.wheels[0].force_lat + car.wheels[1].force_lat;
+    let prev_lat_rear = car.wheels[2].force_lat + car.wheels[3].force_lat;
 
     let mut total_force = Vec3::new(0.0, -GRAVITY * car.mass, 0.0);
     let mut total_torque = Vec3::ZERO;
@@ -896,7 +1394,8 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
 
         // Dynamic MacPherson/double-wishbone camber curve (negative = top inward)
         let static_camber = if w.is_front { -0.032_f32 } else { -0.021_f32 };
-        let bump_camber = -0.11 * (w.compression - 0.10);
+        let comp_frac = w.compression / w.travel.max(0.05);
+        let bump_camber = -0.048 * (comp_frac - 0.23);
         w.camber = (static_camber + bump_camber).clamp(-0.14, 0.06);
 
         if !w.grounded {
@@ -915,7 +1414,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
             let mut spin = w.spin + spin_change;
             let dw = brake_torque[i] / w.inertia * dt;
             spin = if spin.abs() <= dw { 0.0 } else { spin - dw * spin.signum() };
-            w.spin = spin.clamp(-320.0, 320.0);
+            w.spin = spin.clamp(-420.0, 420.0);
             w.angular_rotation = (w.angular_rotation + w.spin * dt) % (2.0 * PI);
             car.wheels[i] = w;
             continue;
@@ -931,20 +1430,36 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         // the terrain/curb/washboard itself rises under the wheel.
         let terrain_rise = g.slope.x * v_mount.x + g.slope.y * v_mount.z;
         let susp_vel = (v_mount - Vec3::Y * terrain_rise).dot(up);
-        let damper_force = digressive_damper(susp_vel, w.bump_damping, w.rebound_damping);
+        let damper_force =
+            digressive_damper(susp_vel, w.bump_damping, w.rebound_damping, car.damper_knee);
 
-        // Progressive hydraulic bump-stop in top 18% of travel + gentle droop check
-        let bump_stop = (w.compression - w.travel * 0.82).max(0.0);
-        let mut fz =
-            w.compression * w.spring - damper_force + bump_stop * bump_stop * 480_000.0;
+        // Dimensionally-invariant progressive hydraulic bump-stop in top 18% of travel
+        let bump_frac = ((w.compression / w.travel.max(0.05)) - 0.82).max(0.0);
+        let bump_force = bump_frac * bump_frac * (w.spring * w.travel * 6.5);
+        let mut fz_spring = w.compression * w.spring - damper_force + bump_force;
 
-        fz += match i {
+        fz_spring += match i {
             0 => arb_front,
             1 => -arb_front,
             2 => arb_rear,
             _ => -arb_rear,
         };
-        let fz = fz.max(0.0);
+        let fz_spring = fz_spring.max(0.0);
+
+        // Kinematic Roll Center: fraction `rc_frac` of lateral force transfers directly
+        // through suspension links (geometric load transfer on tyre normal load `fz` while
+        // shortening the sprung-body roll moment arm by `h_rc`, conserving total weight transfer).
+        let h_contact = (-arm.dot(up)).max(0.02);
+        let h_rc = rc_frac * h_contact;
+        let fz_geo = if rc_frac > 1e-4 {
+            let axle_lat = if w.is_front { prev_lat_front } else { prev_lat_rear };
+            let geo_transfer = axle_lat * h_rc / car.track_width.max(0.1);
+            // Positive `axle_lat` pushes left (+X) -> loads right outside wheel (-X), unloads left (+X)
+            if w.is_left { -geo_transfer } else { geo_transfer }
+        } else {
+            0.0
+        };
+        let fz = (fz_spring + fz_geo).max(0.0);
         w.load = fz;
 
         // Contact-plane basis for this wheel (`left_c = n x fwd_c` points +X / left).
@@ -964,18 +1479,25 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         // Effective road-relative camber (negative = top tilted inward toward turn centre is good)
         let camber_grip = (1.0 - 0.14 * (incl_left * 2.2).powi(2)).clamp(0.85, 1.02);
 
-        // Transient brush carcass model. At speed this relaxes to steady-state slip
-        // ratio / slip angle; near standstill it integrates like a spring (real stiction).
+        // Transient brush carcass model (Pacejka single-contact-point relaxation).
+        // Tread elements transit the contact patch at the faster of wheel rim speed
+        // `|omega * r|` and ground patch speed `hypot(v_lon, v_lat)`, which naturally
+        // bounds wheelspin slip ratio in [-1, 1] and lets the carcass relax promptly
+        // the moment the wheels match ground speed — with zero special-case hacks.
+        let relax_lon = car.relax_lon;
+        let relax_lat = car.relax_lat;
         let v_sx = w.spin * w.radius - v_lon;
         let v_sy = -v_lat;
-        let decay = v_lon.abs() + RELAX_FLOOR;
-        w.defl_lon = (w.defl_lon + v_sx * dt) / (1.0 + decay / RELAX_LON * dt);
-        w.defl_lat = (w.defl_lat + v_sy * dt) / (1.0 + decay / RELAX_LAT * dt);
-        w.defl_lon = w.defl_lon.clamp(-RELAX_LON * DEFL_LIMIT, RELAX_LON * DEFL_LIMIT);
-        w.defl_lat = w.defl_lat.clamp(-RELAX_LAT * DEFL_LIMIT, RELAX_LAT * DEFL_LIMIT);
+        let v_patch = v_lon.hypot(v_lat);
+        let v_tread = (w.spin * w.radius).abs().max(v_patch);
+        let decay = v_tread + car.relax_floor;
+        w.defl_lon = (w.defl_lon + v_sx * dt) / (1.0 + decay / relax_lon * dt);
+        w.defl_lat = (w.defl_lat + v_sy * dt) / (1.0 + decay / relax_lat * dt);
+        w.defl_lon = w.defl_lon.clamp(-relax_lon * DEFL_LIMIT, relax_lon * DEFL_LIMIT);
+        w.defl_lat = w.defl_lat.clamp(-relax_lat * DEFL_LIMIT, relax_lat * DEFL_LIMIT);
 
-        let kappa = w.defl_lon / RELAX_LON;
-        let tan_alpha = w.defl_lat / RELAX_LAT;
+        let kappa = w.defl_lon / relax_lon;
+        let tan_alpha = w.defl_lat / relax_lat;
         w.slip_ratio = kappa;
         w.slip_angle = tan_alpha.atan();
 
@@ -990,7 +1512,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         let temp_grip = 1.0 - 0.10 * overheat;
 
         let (mu_lon_base, mu_lat_base) = surface.friction_lon_lat();
-        let common_mul = g.grip_mul * load_sens * camber_grip * temp_grip;
+        let common_mul = g.grip_mul * load_sens * camber_grip * temp_grip * car.tire_grip_mul;
         let mu_lon = mu_lon_base * common_mul;
         let mu_lat = mu_lat_base * common_mul;
 
@@ -1010,7 +1532,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
 
         // Camber thrust: a tilted pneumatic tyre generates subtle lateral pull in the
         // direction its top leans (fades smoothly to zero at standstill so parked cars don't creep).
-        let roll_fade = (v_lon.abs() / 2.0).clamp(0.0, 1.0);
+        let roll_fade = (v_lon.abs() / (car.relax_floor * 1.33).max(0.2)).clamp(0.0, 1.0);
         f_lat += 0.040 * fz * incl_left.sin() * roll_fade;
 
         w.force_lon = f_lon;
@@ -1023,7 +1545,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         if g.loose_depth > 0.01 {
             let v_horiz = fwd_c * v_lon + left_c * v_lat;
             let vh_len = v_horiz.length();
-            if vh_len > 0.5 {
+            if vh_len > 0.25 {
                 let sin_a = w.slip_angle.sin();
                 let plow_mag =
                     g.loose_depth * fz * 0.18 * (sin_a * sin_a) * (vh_len / 3.5).clamp(0.0, 1.0);
@@ -1031,20 +1553,22 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
             }
         }
 
-        // Pneumatic trail self-aligning torque (Mz): stabilizes turn-in while gripping,
-        // then drops and gently reverses past peak slip so slides feel progressive & alive.
-        let trail = 0.040 * (1.0 - 0.50 * s) * (-0.42 * s).exp();
+        // Pneumatic trail self-aligning torque (Mz), scaled to wheel radius (0.121 * r).
+        let trail = (0.121 * w.radius) * (1.0 - 0.50 * s) * (-0.42 * s).exp();
         let aligning_torque = n * (-trail * f_lat);
 
         // Update tyre carcass temperature from frictional slip power + surface/air cooling.
         let slip_power = (f_lon * v_sx + f_lat * v_sy).abs();
+        let heat_scale = (1250.0 / car.mass.max(1.0)).powf(0.5);
         let ambient = surface.ambient_temp_c();
         let cool_rate = if surface == SurfaceType::SnowIce {
             0.09 + 0.008 * speed
         } else {
             0.035 + 0.004 * speed
         };
-        w.temp_c = (w.temp_c + slip_power * 0.00045 * dt + (ambient - w.temp_c) * cool_rate * dt)
+        w.temp_c = (w.temp_c
+            + slip_power * 0.00045 * heat_scale * dt
+            + (ambient - w.temp_c) * cool_rate * dt)
             .clamp(ambient, 155.0);
 
         // Wheel spin: drive torque against tyre reaction + surface/off-road rolling drag,
@@ -1057,14 +1581,19 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         let mut spin = w.spin + (drive_torque[i] - f_lon * w.radius + rolling) / w.inertia * dt;
         let dw = brake_torque[i] / w.inertia * dt;
         spin = if spin.abs() <= dw { 0.0 } else { spin - dw * spin.signum() };
-        w.spin = spin.clamp(-320.0, 320.0);
+        w.spin = spin.clamp(-420.0, 420.0);
         w.angular_rotation = (w.angular_rotation + w.spin * dt) % (2.0 * PI);
 
-        // Forces act at the contact patch, not at the hub - that offset is what
-        // produces body roll, dive and squat.
-        let force = n * fz + fwd_c * f_lon + left_c * f_lat + f_plow;
+        // Forces act at the contact patch (with lateral force shifted up by `h_rc` to the
+        // kinematic Roll Center when `roll_center_height > 0`, while spring/damper vertical
+        // load `fz_spring` acts on the sprung body so total weight transfer is conserved).
+        let f_vert = n * fz_spring;
+        let f_lon_vec = fwd_c * f_lon;
+        let f_lat_vec = left_c * f_lat;
+        let force = f_vert + f_lon_vec + f_lat_vec + f_plow;
         total_force += force;
-        total_torque += arm.cross(force) + aligning_torque;
+        let arm_lat = arm + up * h_rc;
+        total_torque += arm.cross(f_vert + f_lon_vec + f_plow) + arm_lat.cross(f_lat_vec) + aligning_torque;
 
         car.wheels[i] = w;
     }
@@ -1097,16 +1626,21 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         }
     }
 
-    // -- Chassis floor & bumper contact against the true 3D terrain normal so a
-    //    bottomed-out car scrapes and an off-road car collides realistically with
-    //    steep mountain slopes instead of tunneling through them.
+    // -- Chassis floor & bumper contact against the true 3D terrain normal,
+    //    scaled cleanly to the vehicle's half-extents and mass (works identically
+    //    from 1:8 RC crawlers up to 1:1 rallycross cars!).
+    let ext = car.chassis_half_extents;
+    let floor_k = car.mass * 208.0;
+    let floor_c = car.mass * 8.8;
+    let bumper_y = ext.y * 0.78;
+    let bumper_z = ext.z * 1.10;
     for (sx, sy, sz) in [
-        (0.92_f32, -0.28_f32, 2.05_f32),
-        (-0.92, -0.28, 2.05),
-        (0.92, -0.28, -2.05),
-        (-0.92, -0.28, -2.05),
-        (0.0, 0.22, 2.25),
-        (0.0, 0.22, -2.25),
+        (ext.x, -ext.y, ext.z),
+        (-ext.x, -ext.y, ext.z),
+        (ext.x, -ext.y, -ext.z),
+        (-ext.x, -ext.y, -ext.z),
+        (0.0, bumper_y, bumper_z),
+        (0.0, bumper_y, -bumper_z),
     ] {
         let corner = transform.transform_point(Vec3::new(sx, sy, sz));
         let h = track.height(corner.x, corner.z);
@@ -1115,9 +1649,9 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
             let n = g.normal;
             let arm = corner - pos;
             let v_pt = vel + omega.cross(arm);
-            let pen = ((h - corner.y) * n.y.max(0.25)).min(1.8);
+            let pen = ((h - corner.y) * n.y.max(0.25)).min(ext.z.max(0.25));
             let v_n = v_pt.dot(n);
-            let fn_mag = (pen * 260_000.0 - v_n * 11_000.0).max(0.0);
+            let fn_mag = (pen * floor_k - v_n * floor_c).max(0.0);
             let tangential = v_pt - n * v_n;
             let friction = -tangential.normalize_or_zero() * fn_mag * 0.45;
             let f = n * fn_mag + friction;
@@ -1135,10 +1669,14 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
     // Rigid-body rotation solved in the body frame, including the gyroscopic
     // term, so pitch/roll/yaw stay properly coupled during flicks and jumps.
     let w_body = inv_rot * car.angular_velocity;
-    // Small, physically motivated body-frame damping (aero yaw stability plus
-    // driveline and bushing losses). Nothing like the blanket velocity decay
-    // the previous model relied on to stay upright.
-    let damping = Vec3::new(60.0, 90.0 + 3.5 * speed, 60.0) * w_body;
+    // Small, physically motivated body-frame damping scaled to inertia/mass so
+    // both 1,250 kg full-size cars and 6.6 kg 1:8 RC trucks stay crisp and lively.
+    let mass_scale = car.mass / 1250.0;
+    let damping = Vec3::new(
+        60.0 * mass_scale,
+        (90.0 + 3.5 * speed) * mass_scale,
+        60.0 * mass_scale,
+    ) * w_body;
     let t_body = inv_rot * total_torque - damping;
     let iw = car.inertia * w_body;
     let angular_accel = (t_body - w_body.cross(iw)) / car.inertia;
@@ -1158,7 +1696,7 @@ pub fn step(car: &mut Vehicle, transform: &mut Transform, track: &Track, dt: f32
         || !transform.rotation.is_finite()
     {
         let ground = track.height(0.0, -90.0);
-        *transform = Transform::from_xyz(0.0, ground + 0.55, -90.0);
+        *transform = Transform::from_xyz(0.0, ground + car.spawn_height(), -90.0);
         car.reset();
     }
 }
@@ -1427,6 +1965,321 @@ mod tests {
         let gravel = track.sample_ground(175.0, 55.0);
         assert_eq!(gravel.surface, SurfaceType::Gravel);
         assert!(gravel.loose_depth > 0.4, "gravel should carry loose_depth");
+    }
+
+    #[test]
+    fn summit_settles_launches_in_hi_and_lo_gears_and_stops_cleanly() {
+        let track = Track::default();
+        let ground = track.height(0.0, START_Z);
+        let mut car = Vehicle::traxxas_summit();
+        let mut tr = Transform::from_xyz(0.0, ground + car.spawn_height(), START_Z);
+
+        // 1. Settles cleanly at rest (~15-19 cm CG ride height, ~64.7 N weight)
+        run(&mut car, &mut tr, &track, 2.5);
+        assert!(tr.translation.is_finite());
+        assert!(
+            car.velocity.length() < 0.04,
+            "Summit should sit still, |v| = {}",
+            car.velocity.length()
+        );
+        let ride = tr.translation.y - track.height(tr.translation.x, tr.translation.z);
+        assert!(
+            ride > 0.12 && ride < 0.22,
+            "Summit CG ride height out of range: {ride:.3} m"
+        );
+        let total_load: f32 = car.wheels.iter().map(|w| w.load).sum();
+        let weight = car.mass * GRAVITY;
+        assert!(
+            (total_load - weight).abs() / weight < 0.06,
+            "Summit supported load {total_load:.1} N vs weight {weight:.1} N"
+        );
+
+        // 2. High Gear (25.34:1) full-throttle pull reaches ~60..72 km/h cleanly without flipping
+        assert_eq!(car.powertrain.gear, 2);
+        car.throttle = 1.0;
+        run(&mut car, &mut tr, &track, 4.5);
+        let hi_kmh = car.velocity.length() * 3.6;
+        let up_y = (tr.rotation * Vec3::Y).y;
+        println!(
+            "[Summit HI WOT] speed={hi_kmh:.1} km/h rpm={:.0} up.y={up_y:.3} ride={:.3}m pos=({:.1},{:.1}) \
+             FL(load={:.1},spin={:.1},flon={:.1}) RL(load={:.1},spin={:.1},flon={:.1}) RR(load={:.1},spin={:.1},flon={:.1}) \
+             accel_z={:.2}",
+            car.powertrain.rpm,
+            tr.translation.y - track.height(tr.translation.x, tr.translation.z),
+            tr.translation.x,
+            tr.translation.z,
+            car.wheels[0].load, car.wheels[0].spin, car.wheels[0].force_lon,
+            car.wheels[2].load, car.wheels[2].spin, car.wheels[2].force_lon,
+            car.wheels[3].load, car.wheels[3].spin, car.wheels[3].force_lon,
+            (tr.rotation.inverse() * car.linear_accel).z,
+        );
+        assert!(up_y > 0.75, "Summit flipped on straight WOT launch (up.y = {up_y:.2})");
+        assert!(
+            hi_kmh > 58.0 && hi_kmh < 72.0,
+            "Summit HI gear top speed out of range: {hi_kmh:.1} km/h (rpm={:.0}, gear={}, spin={:.1}, f_lon={:.2}, load={:.1}, y={:.3}, pitch={:.2})",
+            car.powertrain.rpm,
+            car.powertrain.gear,
+            car.wheels[0].spin,
+            car.wheels[0].force_lon,
+            car.wheels[0].load,
+            tr.translation.y,
+            (tr.rotation * Vec3::Z).y
+        );
+
+        // 3. Brake cleanly to a standstill (then release before ESC reverse dwell engages)
+        car.throttle = 0.0;
+        car.brake = 1.0;
+        let mut stop_t = 0.0_f32;
+        while stop_t < 3.5 && car.velocity.length() > 0.25 {
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
+            stop_t += PHYSICS_DT;
+        }
+        assert!(
+            car.velocity.length() <= 0.25,
+            "Summit failed to brake cleanly: {:.2} m/s after {stop_t:.2} s",
+            car.velocity.length()
+        );
+        assert!(stop_t < 2.2, "Summit braking took too long: {stop_t:.2} s");
+        // Continuing to hold brake engages ESC reverse cleanly
+        run(&mut car, &mut tr, &track, 0.9);
+        assert_eq!(car.powertrain.gear, -1, "Summit ESC reverse never engaged");
+        car.brake = 0.0;
+        car.throttle = 0.4;
+        run(&mut car, &mut tr, &track, 1.0);
+        car.throttle = 0.0;
+        run(&mut car, &mut tr, &track, 0.5);
+
+        // 4. Low Gear (70.18:1 crawler range) caps speed at ~14..28 km/h with huge torque
+        car.powertrain.lock_low_gear = true;
+        car.powertrain.gear = 1;
+        car.throttle = 1.0;
+        run(&mut car, &mut tr, &track, 2.5);
+        let lo_kmh = car.velocity.length() * 3.6;
+        println!("[Summit LO WOT] speed={lo_kmh:.1} km/h rpm={:.0}", car.powertrain.rpm);
+        assert_eq!(car.powertrain.gear, 1);
+        assert!(
+            lo_kmh > 14.0 && lo_kmh < 28.0,
+            "Summit LO crawler speed implausible: {lo_kmh:.1} km/h"
+        );
+    }
+
+    #[test]
+    fn summit_rips_asphalt_donuts_open_diff_and_lifts_inside_wheels() {
+        let track = Track::default();
+        let ground = track.height(0.0, START_Z);
+
+        // Part A: Standing-start WOT + full steer on dry asphalt with T-Lock OFF -> rips donuts!
+        let mut car = Vehicle::traxxas_summit();
+        car.powertrain.t_lock = false;
+        let mut tr = Transform::from_xyz(0.0, ground + car.spawn_height(), START_Z);
+        run(&mut car, &mut tr, &track, 1.0);
+
+        car.throttle = 1.0;
+        let mut total_yaw_rad = 0.0_f32;
+        let mut peak_yaw_rate = 0.0_f32;
+        let mut peak_slip_deg = 0.0_f32;
+        for _ in 0..(2.5 / PHYSICS_DT) as usize {
+            apply_steer_input(&mut car, 1.0, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
+            total_yaw_rad += car.angular_velocity.y * PHYSICS_DT;
+            peak_yaw_rate = peak_yaw_rate.max(car.angular_velocity.y.abs());
+            let bv = tr.rotation.inverse() * car.velocity;
+            if bv.length() > 1.5 {
+                peak_slip_deg = peak_slip_deg.max((-bv.x).atan2(bv.z).to_degrees().abs());
+            }
+        }
+        println!(
+            "[Summit Standing Donut OPEN diff] yaw_total={:.0} deg peak_yaw={:.2} rad/s peak_slip={:.1} deg",
+            total_yaw_rad.to_degrees(),
+            peak_yaw_rate,
+            peak_slip_deg,
+        );
+        assert!(
+            total_yaw_rad.to_degrees().abs() > 220.0,
+            "Summit failed to spin donuts with open diffs (rotated {:.0} deg)",
+            total_yaw_rad.to_degrees()
+        );
+
+        // Part B: Rolling entry (~32 km/h) sharp turn / donut on dry asphalt -> dramatic body roll
+        // and inside-wheel lift to the edge of a traction roll!
+        let mut car = Vehicle::traxxas_summit();
+        car.powertrain.t_lock = false;
+        // Start near right edge of the wide asphalt straight (-6 m) so the left turn stays 100% on tarmac
+        let g2 = track.height(-6.0, START_Z);
+        let mut tr = Transform::from_xyz(-6.0, g2 + car.spawn_height(), START_Z);
+        car.velocity = Vec3::new(0.0, 0.0, 9.0); // ~32 km/h
+        for w in car.wheels.iter_mut() {
+            w.spin = 9.0 / w.radius;
+        }
+        run(&mut car, &mut tr, &track, 0.25);
+
+        car.throttle = 0.65;
+        let mut peak_roll_deg = 0.0_f32;
+        let mut min_inside_fl = f32::INFINITY;
+        let mut min_inside_rl = f32::INFINITY;
+        let mut min_up_y = 1.0_f32;
+        let mut rolling_yaw_deg = 0.0_f32;
+        for _ in 0..(1.6 / PHYSICS_DT) as usize {
+            apply_steer_input(&mut car, 1.0, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
+            rolling_yaw_deg += (car.angular_velocity.y * PHYSICS_DT).to_degrees();
+            let roll_deg = (tr.rotation * Vec3::X).y.asin().to_degrees().abs();
+            peak_roll_deg = peak_roll_deg.max(roll_deg);
+            min_up_y = min_up_y.min((tr.rotation * Vec3::Y).y);
+            min_inside_fl = min_inside_fl.min(car.wheels[0].load);
+            min_inside_rl = min_inside_rl.min(car.wheels[2].load);
+        }
+        println!(
+            "[Summit Rolling Asphalt Turn/Donut] yaw_total={rolling_yaw_deg:.0} deg peak_roll={peak_roll_deg:.1} deg \
+             min_inside_FL={min_inside_fl:.2} N min_inside_RL={min_inside_rl:.2} N min_up_y={min_up_y:.3}"
+        );
+        assert!(
+            peak_roll_deg > 8.0,
+            "Summit didn't lean dramatically on dry asphalt (peak roll {peak_roll_deg:.1} deg)"
+        );
+        assert!(
+            min_inside_fl < 1.0 && min_inside_rl < 4.5,
+            "Summit inside wheels didn't lift near rollover (FL={min_inside_fl:.1} N, RL={min_inside_rl:.1} N)"
+        );
+    }
+
+    #[test]
+    fn summit_t_lock_and_abusive_input_stay_finite() {
+        let track = Track::default();
+        let ground = track.height(0.0, START_Z);
+        let mut car = Vehicle::traxxas_summit();
+        car.powertrain.t_lock = true;
+        let mut tr = Transform::from_xyz(0.0, ground + car.spawn_height(), START_Z);
+
+        let mut seed = 0x5011_7701_u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for frame in 0..(15.0 / PHYSICS_DT) as usize {
+            if frame % 30 == 0 {
+                car.throttle = if rnd() > 0.35 { 1.0 } else { 0.0 };
+                car.brake = if rnd() > 0.72 { 1.0 } else { 0.0 };
+                car.handbrake = rnd() > 0.85;
+                apply_steer_input(&mut car, (rnd() - 0.5) * 2.0, 0.1);
+            }
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
+        }
+        assert!(tr.translation.is_finite() && car.velocity.is_finite());
+        assert!(car.angular_velocity.is_finite() && tr.rotation.is_finite());
+        assert!(car.velocity.length() < 30.0, "Summit runaway speed {}", car.velocity.length());
+    }
+
+    #[test]
+    fn lifting_throttle_mid_drift_recovers_lateral_traction_promptly() {
+        let track = Track::default();
+        let ground = track.height(-5.0, START_Z);
+        let mut car = Vehicle::traxxas_summit();
+        let mut tr = Transform::from_xyz(-5.0, ground + car.spawn_height(), START_Z);
+        car.velocity = Vec3::new(0.0, 0.0, 7.5); // ~27 km/h rolling drift entry
+        for w in car.wheels.iter_mut() {
+            w.spin = 7.5 / w.radius;
+        }
+        run(&mut car, &mut tr, &track, 0.20);
+
+        // Initiate a high-wheelspin dry-asphalt power slide
+        car.throttle = 1.0;
+        for _ in 0..(0.65 / PHYSICS_DT) as usize {
+            apply_steer_input(&mut car, 1.0, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
+        }
+        let spinning_slip_ratio = car.wheels[2].slip_ratio.abs().max(car.wheels[3].slip_ratio.abs());
+        assert!(
+            spinning_slip_ratio > 0.35,
+            "expected wheelspin during WOT drift, got {spinning_slip_ratio:.2}"
+        );
+
+        // Lift off throttle & straighten wheel: wheels match ground speed and lateral traction hooks up!
+        car.throttle = 0.0;
+        let mut peak_recovery_lat_g = 0.0_f32;
+        for _ in 0..(0.40 / PHYSICS_DT) as usize {
+            apply_steer_input(&mut car, 0.0, PHYSICS_DT);
+            step(&mut car, &mut tr, &track, PHYSICS_DT);
+            let lat_g = (tr.rotation.inverse() * car.linear_accel).x.abs() / GRAVITY;
+            peak_recovery_lat_g = peak_recovery_lat_g.max(lat_g);
+        }
+        let settled_slip_ratio = 0.5 * (car.wheels[2].slip_ratio.abs() + car.wheels[3].slip_ratio.abs());
+        assert!(
+            settled_slip_ratio < 0.30,
+            "longitudinal slip hung on after lifting throttle: {settled_slip_ratio:.2} \
+             (FL={:+.2} FR={:+.2} RL={:+.2} RR={:+.2} lat_g={peak_recovery_lat_g:.2} v={:.1} spin_r={:.1})",
+            car.wheels[0].slip_ratio,
+            car.wheels[1].slip_ratio,
+            car.wheels[2].slip_ratio,
+            car.wheels[3].slip_ratio,
+            car.velocity.length(),
+            car.wheels[2].spin * car.wheels[2].radius,
+        );
+        assert!(
+            peak_recovery_lat_g > 0.92,
+            "lateral grip failed to hook up after lifting throttle: peak {peak_recovery_lat_g:.2} G"
+        );
+    }
+
+    #[test]
+    fn vehicle_setup_editor_adjusts_cg_roll_center_clearance_and_power_split() {
+        let track = Track::default();
+        let ground = track.height(-6.0, START_Z);
+
+        // 1. Raising Roll Center reduces sprung-body roll angle in the same corner
+        let measure_roll = |rc_pct: f32| -> f32 {
+            let mut car = Vehicle::traxxas_summit();
+            let mut setup = VehicleSetup::default_for(VehiclePreset::TraxxasSummit);
+            setup.roll_center_pct = rc_pct;
+            car.apply_setup(&setup);
+            let mut tr = Transform::from_xyz(-6.0, ground + car.spawn_height(), START_Z);
+            car.velocity = Vec3::new(0.0, 0.0, 9.0);
+            for w in car.wheels.iter_mut() {
+                w.spin = 9.0 / w.radius;
+            }
+            run(&mut car, &mut tr, &track, 0.25);
+            car.throttle = 0.5;
+            let mut peak_roll = 0.0_f32;
+            for _ in 0..(1.0 / PHYSICS_DT) as usize {
+                apply_steer_input(&mut car, 1.0, PHYSICS_DT);
+                step(&mut car, &mut tr, &track, PHYSICS_DT);
+                peak_roll = peak_roll.max((tr.rotation * Vec3::X).y.asin().to_degrees().abs());
+            }
+            peak_roll
+        };
+        let roll_low_rc = measure_roll(0.0);
+        let roll_high_rc = measure_roll(65.0);
+        assert!(
+            roll_high_rc < roll_low_rc * 0.72,
+            "raising Roll Center didn't reduce body roll: {roll_low_rc:.1}° -> {roll_high_rc:.1}°"
+        );
+
+        // 2. Ride height increases static ground clearance; CG offset changes static CG height
+        let mut car = Vehicle::traxxas_summit();
+        let base_cg = car.static_cg_height_m();
+        let base_cl = car.static_ground_clearance_m();
+        let mut setup = VehicleSetup::default_for(VehiclePreset::TraxxasSummit);
+        setup.ride_height_offset_m = 0.030;
+        setup.cg_height_offset_m = 0.015;
+        car.apply_setup(&setup);
+        assert!(car.static_ground_clearance_m() > base_cl + 0.035);
+        assert!(car.static_cg_height_m() > base_cg + 0.035);
+
+        // 3. Setting Front Power = 0% makes the car pure RWD (rears spin hard, fronts only roll)
+        let mut car = Vehicle::traxxas_summit();
+        let mut setup = VehicleSetup::default_for(VehiclePreset::TraxxasSummit);
+        setup.front_power_pct = 0.0;
+        car.apply_setup(&setup);
+        let mut tr = Transform::from_xyz(0.0, ground + car.spawn_height(), START_Z);
+        run(&mut car, &mut tr, &track, 0.6);
+        car.throttle = 1.0;
+        run(&mut car, &mut tr, &track, 0.35);
+        assert!(
+            car.wheels[2].spin > car.wheels[0].spin * 1.35,
+            "0% front power should behave as pure RWD: FL={:.1} vs RL={:.1}",
+            car.wheels[0].spin,
+            car.wheels[2].spin
+        );
     }
 
     #[test]

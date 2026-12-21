@@ -26,14 +26,19 @@ driftmaster/
 │       ├── track.rs              # Catmull-Rom circuit, spatial index, arc-length localisation
 │       ├── env.rs                # DriftEnv: headless RL environment
 │       └── baseline.rs           # pure-pursuit reference driver
+├── crates/driftmaster-wasm/      # WebAssembly bridge (`wasm32-unknown-unknown`) over driftmaster-core
 ├── src/                          # the Bevy game
 │   ├── main.rs                   # app wiring, input, camera rig, vehicle entity setup
 │   ├── sim.rs                    # ECS bridge: newtypes + systems driving the core
 │   ├── render.rs                 # road/curb/shoulder/terrain mesh assembly
+│   ├── skidmarks.rs              # persistent surface-aware tire skid marks
+│   ├── editor.rs                 # live interactive Vehicle Setup Editor ([TAB])
 │   └── ui.rs                     # telemetry HUD
-├── index.html                    # WebGL companion interface
-├── game.js                       # WebGL Three.js implementation
-└── style.css                     # Terminal HUD styling
+└── web/                          # Three.js WebAssembly frontend powered by driftmaster-core
+    ├── index.html
+    ├── app.js
+    ├── style.css
+    └── pkg/driftmaster_wasm.wasm
 ```
 
 **Keep the boundary.** If you find yourself reaching for `bevy::` inside

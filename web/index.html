@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DriftMaster WebAssembly — Rust Core 3D Rally & 1:8 RC Simulator</title>
+  <link rel="icon" type="image/png" href="../assets/icon.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="viewport"></div>
+
+  <!-- Top-Left: Live 6-DOF IMU & Drivetrain Telemetry -->
+  <div class="hud-card telemetry-card">
+    <div class="card-header">
+      <span class="live-dot"></span>
+      <span class="title">DRIFTMASTER WASM</span>
+      <span class="badge" id="badge-engine">RUST 300Hz</span>
+    </div>
+    <div class="meta-line">
+      <div id="lbl-vehicle">1:8 Traxxas Summit</div>
+      <div class="meta-track" id="lbl-track">Classic [1:8 RC]</div>
+    </div>
+
+    <div class="speed-strip">
+      <div class="speed-block">
+        <span class="speed-num" id="val-speed">0</span>
+        <span class="speed-unit">KM/H</span>
+      </div>
+      <div class="gear-block">
+        <span class="gear-val" id="val-gear">HI</span>
+        <span class="rpm-val" id="val-rpm">0 RPM</span>
+      </div>
+      <div class="surface-pill asphalt" id="pill-surface">ASPHALT</div>
+    </div>
+
+    <div class="rpm-bar-bg"><div class="rpm-bar-fill" id="bar-rpm"></div></div>
+
+    <div class="imu-grid">
+      <div class="imu-col">
+        <div class="section-hdr">6-DOF ACCEL (BODY)</div>
+        <div class="row"><span>Ax Lat</span><span id="val-ax">+0.00</span></div>
+        <div class="row"><span>Ay Vert</span><span id="val-ay">+9.81</span></div>
+        <div class="row"><span>Az Lon</span><span id="val-az">+0.00</span></div>
+      </div>
+      <div class="imu-col">
+        <div class="section-hdr">GYRO &amp; DRIFT</div>
+        <div class="row"><span>Yaw Gy</span><span id="val-gy">+0.00</span></div>
+        <div class="row"><span>Slip</span><span id="val-slip">+0.0°</span></div>
+        <div class="row"><span id="lbl-extra">T-Lock</span><span id="val-extra">OPEN</span></div>
+      </div>
+    </div>
+
+    <div class="susp-strip">
+      <div class="susp-item"><span>FL</span><div class="sbar"><div id="sbar-0"></div></div></div>
+      <div class="susp-item"><span>FR</span><div class="sbar"><div id="sbar-1"></div></div></div>
+      <div class="susp-item"><span>RL</span><div class="sbar"><div id="sbar-2"></div></div></div>
+      <div class="susp-item"><span>RR</span><div class="sbar"><div id="sbar-3"></div></div></div>
+    </div>
+  </div>
+
+  <!-- Top-Right: Quick Actions + Live G-G Friction Circle + AI Vision PiP -->
+  <div class="top-right-stack">
+    <div class="hud-card quick-bar">
+      <button id="btn-pilot" class="pilot-btn" title="Toggle Neural Camera+IMU AI Driver [P]">AI Pilot: OFF [P]</button>
+      <button id="btn-vehicle" title="Switch Vehicle [T]">1:8 Summit ⇄ 1:1 WRC [T]</button>
+      <button id="btn-track" title="Next Procedural Mountain Track [N]">New Track [N]</button>
+      <button id="btn-classic" title="Classic Track [M]">Classic [M]</button>
+      <button id="btn-cam" title="Switch Camera [C]">Cam [C]</button>
+      <button id="btn-editor" class="accent" title="Toggle Vehicle Setup Editor [TAB]">Setup Editor [TAB]</button>
+    </div>
+
+    <div class="right-widgets-row">
+      <div class="hud-card ai-card hidden" id="ai-panel">
+        <div class="card-header" style="margin-bottom:4px;">
+          <span class="section-hdr" style="margin:0;color:#6df0aa;">NEURAL AI EYES (CNN+VIO)</span>
+          <span class="badge" id="ai-lock-badge">LOCK</span>
+        </div>
+        <canvas id="ai-cam-canvas" width="160" height="90"></canvas>
+        <div class="ai-stats">
+          <div class="row"><span>VIO Spd / Tgt</span><span id="ai-spd">0 / 0</span></div>
+          <div class="row"><span>Offset / Peak K</span><span id="ai-off">+0.0m / 0.00</span></div>
+          <div class="row"><span>Surf (Near→Far)</span><span id="ai-surf">ASP → ASP</span></div>
+        </div>
+      </div>
+
+      <div class="hud-card gg-card">
+        <div class="section-hdr">G-G FRICTION CIRCLE</div>
+        <canvas id="gg-canvas" width="144" height="144"></canvas>
+        <div class="gg-readout">
+          <span id="val-latg">Lat 0.00G</span>
+          <span id="val-long">Lon 0.00G</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom-Right: Live Interactive Vehicle Setup Editor ([TAB]) -->
+  <div class="hud-card editor-card hidden" id="editor-panel">
+    <div class="card-header">
+      <span class="title">VEHICLE SETUP EDITOR</span>
+      <button class="mini-btn" id="btn-reset-setup">Reset Stock</button>
+    </div>
+    <div class="editor-summary" id="editor-summary">CG: --.- cm | Clearance: --.- cm</div>
+    <div class="editor-sliders" id="editor-sliders"></div>
+  </div>
+
+  <!-- Bottom-Left: Controls Legend -->
+  <div class="hud-card controls-card">
+    <span><kbd>W/S</kbd> Throttle/Brake</span>
+    <span><kbd>A/D</kbd> Steer</span>
+    <span><kbd>Space</kbd> Handbrake</span>
+    <span><kbd>R</kbd> Reset</span>
+    <span><kbd>C</kbd> Cam</span>
+    <span><kbd>P</kbd> AI Pilot</span>
+    <span><kbd>T</kbd> Summit/WRC</span>
+    <span><kbd>G</kbd> LO/HI</span>
+    <span><kbd>L</kbd> T-Lock</span>
+    <span><kbd>N/M</kbd> Track</span>
+    <span><kbd>TAB</kbd> Editor</span>
+    <span><kbd>U</kbd> Audio</span>
+  </div>
+
+  <div id="loading-overlay">
+    <div class="loader-box">
+      <div class="loader-title">DRIFTMASTER WASM</div>
+      <div class="loader-sub" id="loader-status">Loading Rust driftmaster-core.wasm...</div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/driftmaster-core", "crates/engine-sound"]
+members = ["crates/driftmaster-core", "crates/driftmaster-wasm", "crates/engine-sound"]
 
 [package]
 name = "driftmaster"

@@ -165,6 +165,7 @@ pub fn spawn_track_world(
     assets: &WorldAssets,
     scenery_seed: u64,
 ) {
+    let ts = track.scale();
     let nodes = track.nodes();
     let curvatures = track.curvatures();
     let total_nodes = nodes.len();
@@ -228,7 +229,7 @@ pub fn spawn_track_world(
         road_col.push(col);
         road_col.push(col);
 
-        let v_coord = if i == total_nodes { acc_dist } else { cum_dist[i] } * 0.14;
+        let v_coord = if i == total_nodes { acc_dist } else { cum_dist[i] } * (0.14 / ts);
         road_uv.push([0.0, v_coord]);
         road_uv.push([1.0, v_coord]);
 
@@ -275,7 +276,8 @@ pub fn spawn_track_world(
         let right0 = n0.cross(fwd0).normalize_or_zero();
         let fwd_ortho = right0.cross(n0).normalize_or_zero();
         let strip_rot = Quat::from_mat3(&bevy::math::Mat3::from_cols(right0, n0, fwd_ortho));
-        let strip_mesh = Mesh::from(Plane3d::default().mesh().size(start_pt.width * 0.96, 3.2));
+        let strip_mesh =
+            Mesh::from(Plane3d::default().mesh().size(start_pt.width * 0.96, 3.2 * ts));
         commands.spawn((
             PbrBundle {
                 mesh: meshes.add(strip_mesh),
@@ -290,7 +292,7 @@ pub fn spawn_track_world(
                         start_pt.pos.x,
                         track.height(start_pt.pos.x, start_pt.pos.z),
                         start_pt.pos.z,
-                    ) + n0 * 0.04,
+                    ) + n0 * (0.04 * ts).max(0.008),
                 )
                 .with_rotation(strip_rot),
                 ..default()
@@ -301,10 +303,10 @@ pub fn spawn_track_world(
 
     // 3. Continuous 3D Beveled Rumble Curbs & Sloped Outer Shoulders
     // Each curb slice has 4 profile vertices: inner-base -> inner-top -> outer-top -> outer-base
-    let curb_w = 1.25_f32;
-    let curb_h = 0.14_f32;
-    let bevel = 0.22_f32;
-    let shoulder_w = 4.2_f32;
+    let curb_w = 1.25_f32 * ts;
+    let curb_h = 0.14_f32 * ts;
+    let bevel = 0.22_f32 * ts;
+    let shoulder_w = 4.2_f32 * ts;
 
     for side in 0..2 {
         let mut c_pos = Vec::with_capacity(total_nodes * 4);
@@ -330,10 +332,10 @@ pub fn spawn_track_world(
                 (_, false) => [0.95, 0.95, 0.94, 1.0],
             };
 
-            let p0 = base_v - out_dir * 0.04;
+            let p0 = base_v - out_dir * (0.04 * ts);
             let p1 = base_v + out_dir * bevel + n_up * curb_h;
             let p2 = base_v + out_dir * (curb_w - bevel) + n_up * curb_h;
-            let p3 = base_v + out_dir * curb_w - n_up * 0.04;
+            let p3 = base_v + out_dir * curb_w - n_up * (0.04 * ts);
 
             let n_in = (n_up - out_dir * 0.45).normalize();
             let n_out = (n_up + out_dir * 0.55).normalize();
@@ -362,9 +364,9 @@ pub fn spawn_track_world(
             }
 
             // Outer shoulder sloping smoothly down into the terrain heightfield
-            let sh_in = base_v + out_dir * curb_w - Vec3::Y * 0.04;
+            let sh_in = base_v + out_dir * curb_w - Vec3::Y * (0.04 * ts);
             let sh_out_xz = base_v + out_dir * (curb_w + shoulder_w);
-            let sh_out_y = track.height(sh_out_xz.x, sh_out_xz.z) - 0.12;
+            let sh_out_y = track.height(sh_out_xz.x, sh_out_xz.z) - 0.12 * ts;
             let sh_out = Vec3::new(sh_out_xz.x, sh_out_y, sh_out_xz.z);
             let sh_n = (Vec3::Y + out_dir * 0.15).normalize();
 
@@ -435,7 +437,7 @@ pub fn spawn_track_world(
     let (min_x, max_x, min_z, max_z) = track.bounds();
     let cx = 0.5 * (min_x + max_x);
     let cz = 0.5 * (min_z + max_z);
-    let span = (max_x - min_x).max(max_z - min_z) + 920.0;
+    let span = (max_x - min_x).max(max_z - min_z) + 920.0 * ts;
     let terrain_res = 176usize;
     let step = span / terrain_res as f32;
     let half_span = span * 0.5;
@@ -487,8 +489,10 @@ pub fn spawn_track_world(
 
             // Archetype & biome-aware coloring: meadows, highland heather, canyon scree,
             // exposed granite cliff faces, and realistic snow-capped peaks!
-            let noise = ((x * 0.045).sin() * (z * 0.045).cos()) * 0.045
-                + ((x * 0.017 + 1.2).cos() * (z * 0.019 - 0.7).sin()) * 0.03;
+            let sx_w = x / ts;
+            let sz_w = z / ts;
+            let noise = ((sx_w * 0.045).sin() * (sz_w * 0.045).cos()) * 0.045
+                + ((sx_w * 0.017 + 1.2).cos() * (sz_w * 0.019 - 0.7).sin()) * 0.03;
             let valley_grass = match topo.archetype {
                 TerrainArchetype::GlacierBasin => Vec3::new(0.20, 0.30, 0.22),
                 TerrainArchetype::HighlandRidge => Vec3::new(0.24, 0.34, 0.17),
@@ -503,13 +507,14 @@ pub fn spawn_track_world(
                 SurfaceType::SnowIce => {
                     // Keep snowy terrain slightly cooler/darker grey-blue than the bright white road
                     // so snow roads and curbs remain clearly legible from the hood camera.
-                    let snow_f = (1.0 - (nearest_dist[idx] - 25.0).max(0.0) / 140.0).clamp(0.35, 1.0);
+                    let snow_f =
+                        (1.0 - (nearest_dist[idx] - 25.0 * ts).max(0.0) / (140.0 * ts)).clamp(0.35, 1.0);
                     valley_grass.lerp(Vec3::new(0.66, 0.74, 0.83), snow_f)
                 }
             };
 
             // Sub-alpine dark conifer / heather darkening on mid-elevation foothills
-            let sub_alpine = ((y - (topo.tree_line_y - 18.0)) / 24.0).clamp(0.0, 0.55);
+            let sub_alpine = ((y - (topo.tree_line_y - 18.0 * ts)) / (24.0 * ts)).clamp(0.0, 0.55);
             col = col.lerp(Vec3::new(0.18, 0.24, 0.16), sub_alpine * 0.45);
 
             // Steep hillsides & mountain crags reveal stratified alpine granite / canyon rock
@@ -519,13 +524,13 @@ pub fn spawn_track_world(
                 TerrainArchetype::GlacierBasin => Vec3::new(0.34, 0.38, 0.44),
                 _ => Vec3::new(0.40, 0.41, 0.44),
             };
-            let strata = ((y * 0.35).sin() * 0.04).clamp(-0.04, 0.04);
+            let strata = (((y / ts) * 0.35).sin() * 0.04).clamp(-0.04, 0.04);
             let rock_f = ((steep - 0.055) * 4.5).clamp(0.0, 0.92);
             col = col.lerp(rock_col + Vec3::splat(strata), rock_f);
 
             // High alpine peaks get crisp snow caps, while near-vertical sheer cliff
             // faces shed snow so dark granite ribs cut dramatically through the snowpack!
-            let alt_snow = ((y - topo.snow_line_y) / 26.0).clamp(0.0, 0.92);
+            let alt_snow = ((y - topo.snow_line_y) / (26.0 * ts)).clamp(0.0, 0.92);
             let snow_hold = (1.0 - ((steep - 0.22) * 3.2).clamp(0.0, 0.85)).clamp(0.15, 1.0);
             let peak_f = (alt_snow * snow_hold).clamp(0.0, 0.90);
             col = col.lerp(Vec3::new(0.72, 0.78, 0.86), peak_f);
@@ -535,7 +540,7 @@ pub fn spawn_track_world(
             t_positions.push([x, y, z]);
             t_normals.push(n.to_array());
             t_colors.push([col.x, col.y, col.z, 1.0]);
-            t_uvs.push([x * 0.045, z * 0.045]);
+            t_uvs.push([sx_w * 0.045, sz_w * 0.045]);
         }
     }
 
@@ -582,8 +587,9 @@ pub fn spawn_track_world(
         commands.spawn((
             SceneBundle {
                 scene: assets.gantry_scene.clone(),
-                transform: Transform::from_xyz(start_pt.pos.x, gy - 0.08, start_pt.pos.z)
-                    .with_rotation(Quat::from_rotation_y(yaw)),
+                transform: Transform::from_xyz(start_pt.pos.x, gy - 0.08 * ts, start_pt.pos.z)
+                    .with_rotation(Quat::from_rotation_y(yaw))
+                    .with_scale(Vec3::splat(ts)),
                 ..default()
             },
             TrackEntity,
@@ -591,14 +597,17 @@ pub fn spawn_track_world(
 
         // Marshal & timing tower overlooking the start straight
         let left_v = Vec2::new(start_pt.tangent.y, -start_pt.tangent.x);
-        let booth_x = start_pt.pos.x + left_v.x * (start_pt.width * 0.5 + 8.5) + start_pt.tangent.x * 10.0;
-        let booth_z = start_pt.pos.z + left_v.y * (start_pt.width * 0.5 + 8.5) + start_pt.tangent.y * 10.0;
+        let booth_x =
+            start_pt.pos.x + left_v.x * (start_pt.width * 0.5 + 8.5 * ts) + start_pt.tangent.x * 10.0 * ts;
+        let booth_z =
+            start_pt.pos.z + left_v.y * (start_pt.width * 0.5 + 8.5 * ts) + start_pt.tangent.y * 10.0 * ts;
         let booth_y = track.height(booth_x, booth_z);
         commands.spawn((
             SceneBundle {
                 scene: assets.marshal_booth_scene.clone(),
-                transform: Transform::from_xyz(booth_x, booth_y - 0.15, booth_z)
-                    .with_rotation(Quat::from_rotation_y(yaw - std::f32::consts::FRAC_PI_2)),
+                transform: Transform::from_xyz(booth_x, booth_y - 0.15 * ts, booth_z)
+                    .with_rotation(Quat::from_rotation_y(yaw - std::f32::consts::FRAC_PI_2))
+                    .with_scale(Vec3::splat(ts)),
                 ..default()
             },
             TrackEntity,
@@ -607,11 +616,12 @@ pub fn spawn_track_world(
 
     // 6. Corner-Aware Sculta Rally Signage (Chevron Boards & Tire Barriers)
     // Placed automatically on the outside of sharp corners on ANY track!
-    let mut last_sign_s = -20.0_f32;
-    let mut last_barrier_s = -20.0_f32;
+    let mut last_sign_s = -20.0_f32 * ts;
+    let mut last_barrier_s = -20.0_f32 * ts;
     for i in 0..total_nodes {
         let k = curvatures[i];
-        let abs_k = k.abs();
+        // Normalised curvature (equivalent 1:1 curvature `k * ts`) so corners get identical props
+        let abs_k_norm = k.abs() * ts;
         let s_here = cum_dist[i];
 
         // Positive curvature = turning left -> outside of corner is RIGHT (-left_dir).
@@ -624,9 +634,9 @@ pub fn spawn_track_world(
         let outside_2d = if k > 0.0 { -left_2d } else { left_2d };
         let half_w = curr.width * 0.5;
 
-        if abs_k > 0.020 && (s_here - last_sign_s) > 16.0 {
+        if abs_k_norm > 0.020 && (s_here - last_sign_s) > 16.0 * ts {
             last_sign_s = s_here;
-            let dist_out = half_w + 3.4;
+            let dist_out = half_w + 3.4 * ts;
             let sx = curr.pos.x + outside_2d.x * dist_out;
             let sz = curr.pos.z + outside_2d.y * dist_out;
             let sy = track.height(sx, sz);
@@ -636,17 +646,18 @@ pub fn spawn_track_world(
             commands.spawn((
                 SceneBundle {
                     scene: assets.chevron_scene.clone(),
-                    transform: Transform::from_xyz(sx, sy - 0.1, sz)
-                        .with_rotation(Quat::from_rotation_y(yaw)),
+                    transform: Transform::from_xyz(sx, sy - 0.1 * ts, sz)
+                        .with_rotation(Quat::from_rotation_y(yaw))
+                        .with_scale(Vec3::splat(ts)),
                     ..default()
                 },
                 TrackEntity,
             ));
         }
 
-        if abs_k > 0.032 && (s_here - last_barrier_s) > 5.5 {
+        if abs_k_norm > 0.032 && (s_here - last_barrier_s) > 5.5 * ts {
             last_barrier_s = s_here;
-            let dist_out = half_w + 2.35;
+            let dist_out = half_w + 2.35 * ts;
             let bx = curr.pos.x + outside_2d.x * dist_out;
             let bz = curr.pos.z + outside_2d.y * dist_out;
             let by = track.height(bx, bz);
@@ -654,8 +665,9 @@ pub fn spawn_track_world(
             commands.spawn((
                 SceneBundle {
                     scene: assets.tire_barrier_scene.clone(),
-                    transform: Transform::from_xyz(bx, by - 0.05, bz)
-                        .with_rotation(Quat::from_rotation_y(yaw)),
+                    transform: Transform::from_xyz(bx, by - 0.05 * ts, bz)
+                        .with_rotation(Quat::from_rotation_y(yaw))
+                        .with_scale(Vec3::splat(ts)),
                     ..default()
                 },
                 TrackEntity,
@@ -667,17 +679,18 @@ pub fn spawn_track_world(
     let mut rng = Rng::new(scenery_seed ^ 0xA5A5_1337_CAFE_BABE);
     let mut placed_trees = 0usize;
     let max_trees = 210usize;
+    let nature_scale = (ts * 1.45).min(1.0);
 
     for _ in 0..1400 {
         if placed_trees >= max_trees {
             break;
         }
-        let x = rng.range(min_x - 210.0, max_x + 210.0);
-        let z = rng.range(min_z - 210.0, max_z + 210.0);
+        let x = rng.range(min_x - 210.0 * ts, max_x + 210.0 * ts);
+        let z = rng.range(min_z - 210.0 * ts, max_z + 210.0 * ts);
 
         let (d, _near_y, near_w, near_surf) = track.nearest_road_xz(x, z);
         // Keep a generous rally runoff clearance so trees frame the stage without obstructing the road
-        if d < near_w * 0.5 + 11.5 || d > 215.0 {
+        if d < near_w * 0.5 + 11.5 * ts || d > 215.0 * ts {
             continue;
         }
 
@@ -686,15 +699,16 @@ pub fn spawn_track_world(
         if ground_y > topo.tree_line_y {
             continue;
         }
-        let gx = terrain_height_approx(track, x + 2.5, z) - ground_y;
-        let gz = terrain_height_approx(track, x, z + 2.5) - ground_y;
-        if (gx * gx + gz * gz).sqrt() / 2.5 > 0.62 {
+        let d_probe = 2.5 * ts;
+        let gx = terrain_height_approx(track, x + d_probe, z) - ground_y;
+        let gz = terrain_height_approx(track, x, z + d_probe) - ground_y;
+        if (gx * gx + gz * gz).sqrt() / d_probe > 0.62 {
             continue;
         }
 
-        let scale = rng.range(0.85, 1.65);
+        let scale = rng.range(0.85, 1.65) * nature_scale;
         let yaw = rng.range(0.0, std::f32::consts::TAU);
-        let scene = if near_surf == SurfaceType::SnowIce || ground_y > topo.snow_line_y - 10.0 {
+        let scene = if near_surf == SurfaceType::SnowIce || ground_y > topo.snow_line_y - 10.0 * ts {
             assets.snow_pine_scene.clone()
         } else {
             assets.pine_scene.clone()
@@ -703,7 +717,7 @@ pub fn spawn_track_world(
         commands.spawn((
             SceneBundle {
                 scene,
-                transform: Transform::from_xyz(x, ground_y - 0.40, z)
+                transform: Transform::from_xyz(x, ground_y - 0.40 * nature_scale, z)
                     .with_rotation(Quat::from_rotation_y(yaw))
                     .with_scale(Vec3::splat(scale)),
                 ..default()
@@ -719,21 +733,21 @@ pub fn spawn_track_world(
         if placed_rocks >= 56 {
             break;
         }
-        let x = rng.range(min_x - 160.0, max_x + 160.0);
-        let z = rng.range(min_z - 160.0, max_z + 160.0);
+        let x = rng.range(min_x - 160.0 * ts, max_x + 160.0 * ts);
+        let z = rng.range(min_z - 160.0 * ts, max_z + 160.0 * ts);
         let (d, _near_y, near_w, _surf) = track.nearest_road_xz(x, z);
-        if d < near_w * 0.5 + 9.0 || d > 165.0 {
+        if d < near_w * 0.5 + 9.0 * ts || d > 165.0 * ts {
             continue;
         }
         let ground_y = terrain_height_approx(track, x, z);
-        let sx = rng.range(0.75, 2.25);
-        let sy = rng.range(0.60, 1.75);
-        let sz = rng.range(0.75, 2.25);
+        let sx = rng.range(0.75, 2.25) * nature_scale;
+        let sy = rng.range(0.60, 1.75) * nature_scale;
+        let sz = rng.range(0.75, 2.25) * nature_scale;
         let yaw = rng.range(0.0, std::f32::consts::TAU);
         commands.spawn((
             SceneBundle {
                 scene: assets.boulder_scene.clone(),
-                transform: Transform::from_xyz(x, ground_y - 0.20, z)
+                transform: Transform::from_xyz(x, ground_y - 0.20 * nature_scale, z)
                     .with_rotation(Quat::from_rotation_y(yaw))
                     .with_scale(Vec3::new(sx, sy, sz)),
                 ..default()

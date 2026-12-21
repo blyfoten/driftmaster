@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use driftmaster_core::physics::VehiclePreset;
 
 use crate::audio::EngineAudioState;
 use crate::sim::{CameraMode, Telemetry, TrackState};
@@ -56,8 +57,9 @@ pub fn setup_ui(mut commands: Commands) {
             parent.spawn((
                 TextBundle::from_section(
                     "[W/S] Throttle/Brake  [A/D] Steer  [SPACE] Handbrake  [R] Reset\n\
-                     [P] Neural Drift Pilot (NO ESP)  [B] Sine-Wave Vision Calibration vs GT\n\
-                     [V] FSD Overlay  [C] Cam  [E] Engine Sound  [U] Mute  [N] New Track  [M] Classic\n\
+                     [TAB] Vehicle Setup Editor (CG, Roll Center, Clearance, Power F/R)\n\
+                     [T] Switch Vehicle (WRC 1:1 / Traxxas Summit 1:8)  [G] Summit LO/HI  [L] T-Lock Diffs\n\
+                     [P] Neural Pilot  [B] Vision Calib  [V] FSD Overlay  [C] Cam  [E] Sound  [U] Mute  [N/M] Track\n\
                      Pad: [LS] Steer  [RT/LT] Throttle/Brake  [A/RB] Handbrake  [Y] Cam  [View] Reset",
                     TextStyle {
                         font_size: 13.0,
@@ -104,10 +106,21 @@ pub fn update_ui_system(
         ""
     };
 
+    let drivetrain_badge = match imu.preset {
+        VehiclePreset::RallycrossFullScale => {
+            format!("Turbo Boost: {:4.2} bar", imu.boost_bar)
+        }
+        VehiclePreset::TraxxasSummit => format!(
+            "VESC BL | T-Lock: {}",
+            if imu.t_lock { "LOCKED" } else { "OPEN" }
+        ),
+    };
+
     for mut text in query.iter_mut() {
         text.sections[0].value = format!(
             "+--------------------------------------------------------+\n\
              |   DRIFTMASTER  |  {:<36} |\n\
+             |   CAR : {:<46} |\n\
              |   MODE: {:<46} |\n\
              +--------------------------------------------------------+\n\
              | 6-DOF IMU (CENTER OF GRAVITY):                         |\n\
@@ -117,6 +130,7 @@ pub fn update_ui_system(
              +--------------------------------------------------------+\n\
              | VEHICLE & POWERTRAIN:                                  |\n\
              |   Speed / Gear   : {:5.1} km/h   Gear {:>2} ({:5.0} rpm)  |\n\
+             |   Drivetrain     : {:<35} |\n\
              |   Pedals / Steer : T:{:3.0}% B:{:3.0}%  Steer:{:+5.1} deg |\n\
              |   Surface / Slip : {:<19}  Slip:{:+5.1} deg|\n\
              |   Grip (mu) / Cam: {:.2}  |  {:<25} |\n\
@@ -130,6 +144,7 @@ pub fn update_ui_system(
              |   Perceived Surf : {:<11} -> ahead: {:<11}      |\n\
              +--------------------------------------------------------+",
             track_state.label,
+            imu.preset.label(),
             pilot_mode,
             imu.accel_body.x,
             imu.accel_body.y,
@@ -142,6 +157,7 @@ pub fn update_ui_system(
             imu.speed_kmh,
             imu.gear,
             imu.engine_rpm,
+            drivetrain_badge,
             imu.throttle * 100.0,
             imu.brake * 100.0,
             imu.steering_deg,

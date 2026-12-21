@@ -8,7 +8,7 @@
 use bevy::prelude::*;
 
 use driftmaster_core::physics::{
-    self, ImuSensorData, SurfaceType, Vehicle, GRAVITY, MAX_SUBSTEPS, PHYSICS_DT,
+    self, ImuSensorData, SurfaceType, Vehicle, VehiclePreset, GRAVITY, MAX_SUBSTEPS, PHYSICS_DT,
 };
 use driftmaster_core::track::Track;
 
@@ -31,6 +31,15 @@ pub struct Telemetry(pub ImuSensorData);
 pub struct VisualWheel {
     pub wheel_index: usize,
 }
+
+/// Marker on the visual chassis scene child so it rescales cleanly when switching
+/// between 1:1 WRC Rallycross and 1:8 Traxxas Summit presets.
+#[derive(Component)]
+pub struct VisualChassis;
+
+/// Currently selected vehicle preset (also configurable via `--vehicle summit` or `[T]`).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActiveVehiclePreset(pub VehiclePreset);
 
 /// Marks a stretch of road with the surface it represents.
 #[derive(Component, Debug, Clone)]
@@ -121,12 +130,14 @@ pub fn vehicle_physics_system(
 /// steering is a Y rotation and wheel spin is a direct X rotation.
 pub fn wheel_visual_system(
     car_query: Query<&Car>,
-    mut wheel_query: Query<(&VisualWheel, &mut Transform), Without<Car>>,
+    mut wheel_query: Query<(&VisualWheel, &mut Transform), (Without<Car>, Without<VisualChassis>)>,
+    mut chassis_query: Query<&mut Transform, (With<VisualChassis>, Without<Car>, Without<VisualWheel>)>,
 ) {
     let Ok(car) = car_query.get_single() else {
         return;
     };
 
+    let wheel_scale = car.wheel_visual_scale();
     for (vis_wheel, mut w_transform) in wheel_query.iter_mut() {
         let wheel = &car.wheels[vis_wheel.wheel_index];
         w_transform.translation = Vec3::new(
@@ -138,6 +149,12 @@ pub fn wheel_visual_system(
         w_transform.rotation = Quat::from_rotation_y(wheel.steer)
             * Quat::from_rotation_z(camber_z)
             * Quat::from_rotation_x(wheel.angular_rotation);
+        w_transform.scale = wheel_scale;
+    }
+
+    let chassis_scale = car.chassis_visual_scale();
+    for mut ch_tf in chassis_query.iter_mut() {
+        ch_tf.scale = chassis_scale;
     }
 }
 
@@ -182,8 +199,10 @@ pub fn surface_plume_system(
     let Ok((car_tf, car)) = car_query.get_single() else {
         return;
     };
+    let is_rc = car.preset == VehiclePreset::TraxxasSummit;
+    let plume_scale = if is_rc { 0.28 } else { 1.0 };
     let speed = car.velocity.length();
-    if speed < 3.5 {
+    if speed < (if is_rc { 1.4 } else { 3.5 }) {
         return;
     }
 
@@ -195,7 +214,7 @@ pub fn surface_plume_system(
         let contact_local = Vec3::new(
             w.local_mount.x,
             w.local_mount.y - (w.rest_length - w.compression) - w.radius * 0.72,
-            w.local_mount.z - 0.18,
+            w.local_mount.z - 0.18 * plume_scale,
         );
         let world_pos = car_tf.transform_point(contact_local);
         let surf = circuit.surface(world_pos.x, world_pos.z);
@@ -207,10 +226,12 @@ pub fn surface_plume_system(
                 slip_intensity > (if is_rear { 0.42 } else { 0.58 }) || (is_rear && car.handbrake)
             }
             SurfaceType::Gravel => {
-                (is_rear && speed > 7.0) || slip_intensity > (if is_rear { 0.24 } else { 0.34 })
+                (is_rear && speed > (if is_rc { 2.5 } else { 7.0 }))
+                    || slip_intensity > (if is_rear { 0.24 } else { 0.34 })
             }
             SurfaceType::SnowIce => {
-                (is_rear && speed > 6.5) || slip_intensity > (if is_rear { 0.20 } else { 0.30 })
+                (is_rear && speed > (if is_rc { 2.2 } else { 6.5 }))
+                    || slip_intensity > (if is_rear { 0.20 } else { 0.30 })
             }
         };
         if !emit {
@@ -218,8 +239,12 @@ pub fn surface_plume_system(
         }
 
         spawner.seq = spawner.seq.wrapping_add(1);
-        let jitter_x = ((spawner.seq.wrapping_mul(2654435761) >> 24) as f32 / 255.0 - 0.5) * 0.35;
-        let jitter_z = ((spawner.seq.wrapping_mul(1597334677) >> 24) as f32 / 255.0 - 0.5) * 0.35;
+        let jitter_x =
+            (((spawner.seq.wrapping_mul(2654435761) >> 24) as f32 / 255.0 - 0.5) * 0.35)
+                * plume_scale;
+        let jitter_z =
+            (((spawner.seq.wrapping_mul(1597334677) >> 24) as f32 / 255.0 - 0.5) * 0.35)
+                * plume_scale;
 
         let mat = match surf {
             SurfaceType::Asphalt => assets.smoke_mat.clone(),
@@ -228,8 +253,14 @@ pub fn surface_plume_system(
         };
 
         let back = -(car_tf.rotation * Vec3::Z);
-        let vel = car.velocity * 0.18 + back * 2.2 + Vec3::new(jitter_x, 1.35 + slip_intensity.min(1.5), jitter_z);
-        let start_s = (0.45 + slip_intensity.min(1.2) * 0.25).clamp(0.45, 0.95);
+        let vel = car.velocity * 0.18
+            + back * (2.2 * plume_scale)
+            + Vec3::new(
+                jitter_x,
+                (1.35 + slip_intensity.min(1.5)) * plume_scale,
+                jitter_z,
+            );
+        let start_s = (0.45 + slip_intensity.min(1.2) * 0.25).clamp(0.45, 0.95) * plume_scale;
 
         commands.spawn((
             PbrBundle {
@@ -295,5 +326,8 @@ pub fn imu_sensor_system(
         telemetry.brake = car.brake;
         telemetry.handbrake = car.handbrake;
         telemetry.steering_deg = car.steering_angle.to_degrees();
+        telemetry.boost_bar = car.powertrain.boost_bar;
+        telemetry.preset = car.preset;
+        telemetry.t_lock = car.powertrain.t_lock;
     }
 }

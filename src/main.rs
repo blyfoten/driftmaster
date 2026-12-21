@@ -1,7 +1,9 @@
 mod audio;
+mod editor;
 mod fsd_viz;
 mod render;
 mod sim;
+mod skidmarks;
 mod ui;
 mod vision_bridge;
 mod vision_recorder;
@@ -13,14 +15,17 @@ use bevy::render::view::screenshot::ScreenshotManager;
 use bevy::render::view::RenderLayers;
 use bevy::window::{PresentMode, PrimaryWindow};
 
-use driftmaster_core::physics::{apply_steer_input, Vehicle};
+use driftmaster_core::physics::{apply_steer_input, Vehicle, VehiclePreset};
 use driftmaster_core::track::Track;
 
+use editor::{VehicleEditorPlugin, VehicleEditorState};
 use render::{setup_track, setup_world_assets_and_sky, spawn_track_world, TrackEntity, WorldAssets};
 use sim::{
-    imu_sensor_system, surface_plume_system, vehicle_physics_system, wheel_visual_system, Car,
-    CameraMode, Circuit, PlumeSpawner, SurfacePlume, Telemetry, TrackState, VisualWheel,
+    imu_sensor_system, surface_plume_system, vehicle_physics_system, wheel_visual_system,
+    ActiveVehiclePreset, Car, CameraMode, Circuit, PlumeSpawner, SurfacePlume, Telemetry,
+    TrackState, VisualChassis, VisualWheel,
 };
+use skidmarks::{setup_tire_marks, tire_marks_system, TireMarks};
 use ui::{setup_ui, update_ui_system};
 use vision_bridge::{
     autopilot_drive_system, Autopilot, SensorCameraTarget, SensorHoodCamera, VisionAutopilotPlugin,
@@ -45,12 +50,13 @@ struct CaptureConfig {
     record_vision_path: Option<String>,
 }
 
-fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
+fn parse_cli() -> (bool, bool, CameraMode, u64, VehiclePreset, CaptureConfig) {
     let args: Vec<String> = std::env::args().collect();
     let mut autopilot = false;
     let mut calibrate = false;
     let mut cam = CameraMode::HoodWideAngle;
     let mut track_seed = 0u64;
+    let mut preset = VehiclePreset::RallycrossFullScale;
     let mut capture = CaptureConfig {
         screenshot_path: None,
         capture_frame: 90,
@@ -65,6 +71,14 @@ fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
         match args[i].as_str() {
             "--autopilot" | "-a" => autopilot = true,
             "--calibrate" | "-b" => calibrate = true,
+            "--vehicle" | "-v" if i + 1 < args.len() => {
+                i += 1;
+                if args[i].eq_ignore_ascii_case("summit") || args[i].eq_ignore_ascii_case("rc") {
+                    preset = VehiclePreset::TraxxasSummit;
+                } else {
+                    preset = VehiclePreset::RallycrossFullScale;
+                }
+            }
             "--cam" if i + 1 < args.len() => {
                 i += 1;
                 if args[i].eq_ignore_ascii_case("chase") {
@@ -98,31 +112,47 @@ fn parse_cli() -> (bool, bool, CameraMode, u64, CaptureConfig) {
         i += 1;
     }
 
-    (autopilot, calibrate, cam, track_seed, capture)
+    (autopilot, calibrate, cam, track_seed, preset, capture)
+}
+
+fn build_track_for_preset(seed: u64, preset: VehiclePreset) -> (Track, TrackState) {
+    let scale = preset.track_scale();
+    let is_rc = scale < 0.5;
+    if seed == 0 {
+        let trk = Track::default().scaled(scale);
+        let label = if is_rc {
+            format!("Classic Rallycross [1:8 RC {:.0}m]", trk.length())
+        } else {
+            "Classic Mixed-Surface Rallycross".into()
+        };
+        (trk, TrackState { seed: 0, label })
+    } else {
+        let trk = Track::generate(seed).scaled(scale);
+        let (lo_y, hi_y) = trk.elevation_span();
+        let label = if is_rc {
+            format!(
+                "#{seed} {} [1:8 RC {:.0}m, dAlt {:.1}m]",
+                trk.topology().archetype.label(),
+                trk.length(),
+                hi_y - lo_y
+            )
+        } else {
+            format!(
+                "#{seed} {} (dAlt {:.0}m)",
+                trk.topology().archetype.label(),
+                hi_y - lo_y
+            )
+        };
+        (trk, TrackState { seed, label })
+    }
 }
 
 fn main() {
-    let (start_autopilot, start_calibrate, start_cam, start_seed, capture) = parse_cli();
+    let (start_autopilot, start_calibrate, start_cam, start_seed, start_preset, capture) =
+        parse_cli();
     let record_vision_path = capture.record_vision_path.clone();
 
-    let (initial_track, initial_state) = if start_seed == 0 {
-        (Track::default(), TrackState::default())
-    } else {
-        let trk = Track::generate(start_seed);
-        let (lo_y, hi_y) = trk.elevation_span();
-        let label = format!(
-            "#{start_seed} {} (dAlt {:.0}m)",
-            trk.topology().archetype.label(),
-            hi_y - lo_y
-        );
-        (
-            trk,
-            TrackState {
-                seed: start_seed,
-                label,
-            },
-        )
-    };
+    let (initial_track, initial_state) = build_track_for_preset(start_seed, start_preset);
 
     let asset_path = std::fs::canonicalize("assets")
         .map(|p| p.to_string_lossy().into_owned())
@@ -166,6 +196,7 @@ fn main() {
     .insert_resource(Circuit(initial_track))
     .insert_resource(initial_state)
     .insert_resource(start_cam)
+    .insert_resource(ActiveVehiclePreset(start_preset))
     .insert_resource(capture)
     .init_resource::<Telemetry>()
     .init_resource::<PlumeSpawner>();
@@ -194,19 +225,28 @@ fn main() {
     } else {
         app.add_plugins(fsd_viz::FsdVisualizationPlugin)
             .add_plugins(audio::EngineAudioPlugin)
+            .add_plugins(VehicleEditorPlugin)
             .add_systems(
                 Startup,
-                (setup_world_assets_and_sky, setup_track, setup_vehicle, setup_ui).chain(),
+                (
+                    setup_world_assets_and_sky,
+                    setup_track,
+                    setup_tire_marks,
+                    setup_vehicle,
+                    setup_ui,
+                )
+                    .chain(),
             )
             .add_systems(
                 Update,
                 (
-                    track_switch_system,
                     vehicle_input_system,
+                    track_switch_system,
                     autopilot_drive_system,
                     vehicle_physics_system,
                     wheel_visual_system,
                     surface_plume_system,
+                    tire_marks_system,
                     imu_sensor_system,
                     camera_switch_and_follow_system,
                     update_ui_system,
@@ -234,14 +274,27 @@ fn alpine_fog() -> FogSettings {
     }
 }
 
+fn onboard_camera_transform(vehicle: &Vehicle) -> Transform {
+    let (mount, pitch_deg) = vehicle.camera_mount();
+    let pitch_drop = 14.0 * pitch_deg.to_radians().tan();
+    Transform::from_translation(mount)
+        .looking_at(Vec3::new(mount.x, mount.y - pitch_drop, mount.z + 14.0), Vec3::Y)
+}
+
 fn setup_vehicle(
     mut commands: Commands,
     track: Res<Circuit>,
     assets: Res<WorldAssets>,
     sensor_target: Res<SensorCameraTarget>,
+    preset: Res<ActiveVehiclePreset>,
     capture: Res<CaptureConfig>,
 ) {
-    let vehicle = Vehicle::rally_default();
+    let vehicle = Vehicle::for_preset(preset.0);
+    let chassis_scale = vehicle.chassis_visual_scale();
+    let wheel_scale = vehicle.wheel_visual_scale();
+    let windshield_transform = onboard_camera_transform(&vehicle);
+    let (chase_back, chase_up, chase_look_up) = vehicle.chase_camera_offsets();
+    let spawn_h = vehicle.spawn_height();
     let wheel_mounts: [Vec3; 4] = [
         vehicle.wheels[0].local_mount,
         vehicle.wheels[1].local_mount,
@@ -249,14 +302,15 @@ fn setup_vehicle(
         vehicle.wheels[3].local_mount,
     ];
 
-    let (start_pos, start_rot) = if let Some(s) = capture.start_s {
+    let (mut start_pos, start_rot) = if let Some(s) = capture.start_s {
         let pt = track.at_s(s);
-        let y = track.height(pt.pos.x, pt.pos.z) + 0.65;
+        let y = track.height(pt.pos.x, pt.pos.z) + spawn_h;
         let yaw = pt.tangent.x.atan2(pt.tangent.y);
         (Vec3::new(pt.pos.x, y, pt.pos.z), Quat::from_rotation_y(yaw))
     } else {
         track.start_pose()
     };
+    start_pos.y = track.height(start_pos.x, start_pos.z) + spawn_h;
 
     commands
         .spawn((
@@ -267,38 +321,35 @@ fn setup_vehicle(
             Car(vehicle),
         ))
         .with_children(|parent| {
-            // Sculta-authored WRC 4WD Rally Car Chassis
-            parent.spawn(SceneBundle {
-                scene: assets.rally_car_scene.clone(),
-                ..default()
-            });
+            // Sculta-authored WRC 4WD Rally Car / scaled 1:8 Traxxas Summit Chassis
+            parent.spawn((
+                SceneBundle {
+                    scene: assets.rally_car_scene.clone(),
+                    transform: Transform::from_scale(chassis_scale),
+                    ..default()
+                },
+                VisualChassis,
+            ));
 
-            // 4 Sculta-authored Gold 6-Spoke WRC Rally Wheels (axle along +X)
+            // 4 Sculta-authored Wheels (rescaled for 7.1" Canyon AT tires in Summit mode)
             for (i, &mount) in wheel_mounts.iter().enumerate() {
                 parent.spawn((
                     SceneBundle {
                         scene: assets.rally_wheel_scene.clone(),
-                        transform: Transform::from_translation(mount),
+                        transform: Transform::from_translation(mount).with_scale(wheel_scale),
                         ..default()
                     },
                     VisualWheel { wheel_index: i },
                 ));
             }
 
-            // Windshield-top / roof-header self-driving camera mount (y=1.06, z=0.52 ->
-            // ~1.56 m above tarmac, 82 deg vertical / ~113 deg horizontal FOV, 6 deg down tilt).
-            // Both the player's Windshield Cam and the AI Sensor Cam share this exact viewpoint!
-            let pitch_drop = 14.0 * 6.0_f32.to_radians().tan();
-            let windshield_transform = Transform::from_xyz(0.0, 1.06, 0.52)
-                .looking_at(Vec3::new(0.0, 1.06 - pitch_drop, 14.52), Vec3::Y);
-
-            // Wide-Angle Windshield-Top Camera for the player viewport
+            // Wide-Angle Windshield-Top / Jetson TX2 CSI Camera for the player viewport
             parent.spawn((
                 Camera3dBundle {
                     projection: Projection::Perspective(PerspectiveProjection {
                         fov: 82.0_f32.to_radians(),
                         aspect_ratio: 16.0 / 9.0,
-                        near: 0.08,
+                        near: 0.04,
                         far: 2400.0,
                     }),
                     transform: windshield_transform,
@@ -314,7 +365,7 @@ fn setup_vehicle(
                 HoodCamera,
             ));
 
-            // Dedicated Offscreen Windshield-Top Camera (160x90, 82 deg FOV) feeding
+            // Dedicated Offscreen Windshield-Top / TX2 Camera (160x90, 82 deg FOV) feeding
             // the Vision CNN + 6-DOF IMU Drift Pilot live every frame, even in Chase Cam!
             // Strictly RenderLayer 0 so FSD AR overlays on layer 1 NEVER enter raw pixels.
             parent.spawn((
@@ -322,7 +373,7 @@ fn setup_vehicle(
                     projection: Projection::Perspective(PerspectiveProjection {
                         fov: 82.0_f32.to_radians(),
                         aspect_ratio: SENSOR_W as f32 / SENSOR_H as f32,
-                        near: 0.08,
+                        near: 0.04,
                         far: 900.0,
                     }),
                     transform: windshield_transform,
@@ -347,11 +398,13 @@ fn setup_vehicle(
             projection: Projection::Perspective(PerspectiveProjection {
                 fov: 68.0_f32.to_radians(),
                 aspect_ratio: 16.0 / 9.0,
-                near: 0.1,
+                near: 0.05,
                 far: 2400.0,
             }),
-            transform: Transform::from_translation(start_pos + back * 8.0 + Vec3::new(0.0, 3.0, 0.0))
-                .looking_at(start_pos + Vec3::new(0.0, 0.8, 0.0), Vec3::Y),
+            transform: Transform::from_translation(
+                start_pos + back * chase_back + Vec3::new(0.0, chase_up, 0.0),
+            )
+            .looking_at(start_pos + Vec3::new(0.0, chase_look_up, 0.0), Vec3::Y),
             camera: Camera {
                 is_active: false,
                 order: 0,
@@ -369,12 +422,15 @@ fn setup_vehicle(
 // Dynamic Track Switching (Classic / Procedural Circuits)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn track_switch_system(
     mut commands: Commands,
     keyboard: Res<ButtonInput<KeyCode>>,
+    active_preset: Res<ActiveVehiclePreset>,
     mut circuit: ResMut<Circuit>,
     mut track_state: ResMut<TrackState>,
     mut autopilot: ResMut<Autopilot>,
+    mut tire_marks: Option<ResMut<TireMarks>>,
     assets: Res<WorldAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -382,10 +438,13 @@ fn track_switch_system(
     plumes: Query<Entity, With<SurfacePlume>>,
     mut car_query: Query<(&mut Transform, &mut Car)>,
 ) {
+    let scale_changed = (circuit.scale() - active_preset.0.track_scale()).abs() > 1e-4;
     let next_seed = if keyboard.just_pressed(KeyCode::KeyN) {
         Some(track_state.seed.wrapping_add(1).max(1))
     } else if keyboard.just_pressed(KeyCode::KeyM) {
         Some(0)
+    } else if scale_changed {
+        Some(track_state.seed)
     } else {
         None
     };
@@ -400,22 +459,12 @@ fn track_switch_system(
     for e in plumes.iter() {
         commands.entity(e).despawn();
     }
+    if let Some(ref mut marks) = tire_marks {
+        marks.clear(&mut meshes);
+    }
 
-    let new_track = if seed == 0 {
-        track_state.seed = 0;
-        track_state.label = "Classic Mixed-Surface Rallycross".into();
-        Track::default()
-    } else {
-        let trk = Track::generate(seed);
-        let (lo_y, hi_y) = trk.elevation_span();
-        track_state.seed = seed;
-        track_state.label = format!(
-            "#{seed} {} (dAlt {:.0}m)",
-            trk.topology().archetype.label(),
-            hi_y - lo_y
-        );
-        trk
-    };
+    let (new_track, new_state) = build_track_for_preset(seed, active_preset.0);
+    *track_state = new_state;
 
     spawn_track_world(
         &mut commands,
@@ -428,7 +477,9 @@ fn track_switch_system(
 
     let (start_pos, start_rot) = new_track.start_pose();
     for (mut tf, mut car) in car_query.iter_mut() {
-        tf.translation = start_pos;
+        let mut p = start_pos;
+        p.y = new_track.height(p.x, p.z) + car.spawn_height();
+        tf.translation = p;
         tf.rotation = start_rot;
         car.reset();
     }
@@ -500,8 +551,15 @@ fn vehicle_input_system(
     pad_button_axes: Res<Axis<GamepadButton>>,
     pad_axes: Res<Axis<GamepadAxis>>,
     mut query: Query<(&mut Transform, &mut Car)>,
+    mut onboard_cams: Query<
+        &mut Transform,
+        (Or<(With<HoodCamera>, With<SensorHoodCamera>)>, Without<Car>),
+    >,
     mut cam_mode: ResMut<CameraMode>,
+    mut active_preset: ResMut<ActiveVehiclePreset>,
     mut autopilot: ResMut<Autopilot>,
+    mut tire_marks: Option<ResMut<TireMarks>>,
+    editor: Option<Res<VehicleEditorState>>,
     track: Res<Circuit>,
     time: Res<Time>,
 ) {
@@ -535,13 +593,44 @@ fn vehicle_input_system(
     }
 
     for (mut transform, mut car) in query.iter_mut() {
-        // Reset Car onto start line of whichever track is active
+        // [T] Live toggle between 1:1 WRC Rallycross and 1:8 Traxxas Summit (Jetson TX2)
+        if keyboard.just_pressed(KeyCode::KeyT) {
+            let next_preset = active_preset.0.toggle();
+            active_preset.0 = next_preset;
+            car.0 = Vehicle::for_preset(next_preset);
+            let h = track.height(transform.translation.x, transform.translation.z);
+            transform.translation.y = h + car.spawn_height();
+            let yaw = transform.rotation.to_euler(EulerRot::YXZ).0;
+            transform.rotation = Quat::from_rotation_y(yaw);
+            let cam_tf = onboard_camera_transform(&car.0);
+            for mut ctf in onboard_cams.iter_mut() {
+                *ctf = cam_tf;
+            }
+            autopilot.reset();
+            continue;
+        }
+
+        // Traxxas Summit live 2-speed LO/HI shift [G] & T-Lock differential lockers [L]
+        if car.powertrain.is_electric {
+            if keyboard.just_pressed(KeyCode::KeyG) {
+                car.powertrain.lock_low_gear = !car.powertrain.lock_low_gear;
+            }
+            if keyboard.just_pressed(KeyCode::KeyL) {
+                car.powertrain.t_lock = !car.powertrain.t_lock;
+            }
+        }
+
+        // Reset Car onto start line of whichever track is active (keep existing skid marks!)
         if keyboard.just_pressed(KeyCode::KeyR) || pad.reset {
-            let (start_pos, start_rot) = track.start_pose();
+            let (mut start_pos, start_rot) = track.start_pose();
+            start_pos.y = track.height(start_pos.x, start_pos.z) + car.spawn_height();
             transform.translation = start_pos;
             transform.rotation = start_rot;
             car.reset();
             autopilot.reset();
+            if let Some(ref mut marks) = tire_marks {
+                marks.break_ribbons();
+            }
             continue;
         }
 
@@ -549,10 +638,11 @@ fn vehicle_input_system(
         // can visually compare the camera CNN's estimated track vs actual ground truth!
         if autopilot.calibration_sine_wave {
             let pos = transform.translation;
+            let ts = track.scale();
             let here = track.locate(pos.x, pos.z);
-            let look_s = here.s + 11.0;
+            let look_s = here.s + 11.0 * ts;
             let goal_pt = track.at_s(look_s);
-            let target_lat = (0.055 * look_s).sin() * (goal_pt.width * 0.25);
+            let target_lat = ((0.055 / ts) * look_s).sin() * (goal_pt.width * 0.25);
             let left = Vec2::new(goal_pt.tangent.y, -goal_pt.tangent.x);
             let aim_world = Vec3::new(
                 goal_pt.pos.x + left.x * target_lat,
@@ -581,11 +671,16 @@ fn vehicle_input_system(
             continue;
         }
 
+        let allow_arrows = !editor.as_deref().is_some_and(|e| e.open);
         let mut input = 0.0_f32;
-        if keyboard.pressed(KeyCode::KeyA) || keyboard.pressed(KeyCode::ArrowLeft) {
+        if keyboard.pressed(KeyCode::KeyA)
+            || (allow_arrows && keyboard.pressed(KeyCode::ArrowLeft))
+        {
             input += 1.0;
         }
-        if keyboard.pressed(KeyCode::KeyD) || keyboard.pressed(KeyCode::ArrowRight) {
+        if keyboard.pressed(KeyCode::KeyD)
+            || (allow_arrows && keyboard.pressed(KeyCode::ArrowRight))
+        {
             input -= 1.0;
         }
         // Keyboard and pad are both live; whichever asks for more wins. The
@@ -599,7 +694,9 @@ fn vehicle_input_system(
         // throttle/brake modulation instead of brutal 0->100% instant lockups.
         // The pad triggers are already analog, so they pass straight through:
         // whichever of the ramped key and the trigger asks for more wins.
-        let thr_target = if keyboard.pressed(KeyCode::KeyW) || keyboard.pressed(KeyCode::ArrowUp) {
+        let thr_target = if keyboard.pressed(KeyCode::KeyW)
+            || (allow_arrows && keyboard.pressed(KeyCode::ArrowUp))
+        {
             1.0_f32
         } else {
             0.0_f32
@@ -608,7 +705,9 @@ fn vehicle_input_system(
         car.throttle += (thr_target - car.throttle).clamp(-thr_rate * dt, thr_rate * dt);
         car.throttle = car.throttle.max(pad.throttle);
 
-        let brk_target = if keyboard.pressed(KeyCode::KeyS) || keyboard.pressed(KeyCode::ArrowDown) {
+        let brk_target = if keyboard.pressed(KeyCode::KeyS)
+            || (allow_arrows && keyboard.pressed(KeyCode::ArrowDown))
+        {
             1.0_f32
         } else {
             0.0_f32
@@ -628,7 +727,7 @@ fn camera_switch_and_follow_system(
     mut commands: Commands,
     cam_mode: Res<CameraMode>,
     time: Res<Time>,
-    car_query: Query<&Transform, (With<Car>, Without<FollowCamera>, Without<HoodCamera>)>,
+    car_query: Query<(&Transform, &Car), (Without<FollowCamera>, Without<HoodCamera>)>,
     mut hood_cam_query: Query<(Entity, &mut Camera), (With<HoodCamera>, Without<FollowCamera>)>,
     mut follow_cam_query: Query<
         (Entity, &mut Camera, &mut Transform),
@@ -650,14 +749,15 @@ fn camera_switch_and_follow_system(
         cam.is_active = !is_hood;
         if !is_hood {
             commands.entity(entity).insert(IsDefaultUiCamera);
-            if let Ok(car_trans) = car_query.get_single() {
+            if let Ok((car_trans, car)) = car_query.get_single() {
+                let (back_d, height, look_up) = car.chase_camera_offsets();
                 let car_pos = car_trans.translation;
                 let car_back = -(car_trans.rotation * Vec3::Z);
-                let target_pos = car_pos + car_back * 7.5 + Vec3::new(0.0, 2.8, 0.0);
+                let target_pos = car_pos + car_back * back_d + Vec3::new(0.0, height, 0.0);
 
                 let dt = time.delta_seconds();
                 cam_trans.translation = cam_trans.translation.lerp(target_pos, (8.0 * dt).min(1.0));
-                cam_trans.look_at(car_pos + Vec3::new(0.0, 0.8, 0.0), Vec3::Y);
+                cam_trans.look_at(car_pos + Vec3::new(0.0, look_up, 0.0), Vec3::Y);
             }
         } else {
             commands.entity(entity).remove::<IsDefaultUiCamera>();

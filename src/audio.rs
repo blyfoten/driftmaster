@@ -211,21 +211,40 @@ fn update_engine_audio_system(
         .sum::<f64>()
         * 0.25;
 
+    let (synth_rpm, synth_gear, synth_limiter) = if car.powertrain.is_electric {
+        // Map 0..28,000 electric motor RPM cleanly into the synth's 950..7,200 rpm
+        // turbine/whine sweep without hitting ICE rev-limiter cuts.
+        let frac = (car.powertrain.rpm / car.powertrain.redline_rpm.max(1.0)).clamp(0.0, 1.0);
+        (950.0 + frac as f64 * 6000.0, car.powertrain.gear.clamp(-1, 2), false)
+    } else {
+        (
+            car.powertrain.rpm as f64,
+            car.powertrain.gear,
+            car.powertrain.rpm >= car.powertrain.redline_rpm - 60.0,
+        )
+    };
+
     let params = *audio.drive.step(&EngineTelemetry {
         dt,
-        rpm: car.powertrain.rpm as f64,
+        rpm: synth_rpm,
         throttle: car.throttle as f64,
         brake: car.brake as f64,
-        gear: car.powertrain.gear,
+        gear: synth_gear,
         speed,
         clutch: None,
-        limiter: Some(car.powertrain.rpm >= car.powertrain.redline_rpm - 60.0),
+        limiter: Some(synth_limiter),
         wheel_slip: Some(avg_wheel_slip),
     });
 
     let inputs = Inputs {
-        distance: if is_hood { 0.04 } else { 0.16 },
-        aggression: 0.72,
+        distance: if car.powertrain.is_electric {
+            0.45
+        } else if is_hood {
+            0.04
+        } else {
+            0.16
+        },
+        aggression: if car.powertrain.is_electric { 0.35 } else { 0.72 },
         ..Inputs::default()
     };
 
