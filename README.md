@@ -27,7 +27,7 @@ Traverse continuous track segments with distinct friction coefficients ($\mu$) a
 | Surface | Friction ($\mu$) | Characteristics |
 | :--- | :---: | :--- |
 | **Asphalt** | **1.28** | High grip, fast cornering, sharp turn-in, dark tarmac visual |
-| **Gravel** | **0.78** | Moderate grip, loose gravel slides, dust particle plumes, earth tones |
+| **Gravel** | **0.84** | Moderate grip, loose gravel slides, dust particle plumes, earth tones |
 | **Snow / Ice** | **0.34** | Low grip, extended braking distances, slippery drift transitions, ice reflections |
 
 These are competition-tyre coefficients — a rally car on the right rubber for the surface, not a road car caught out on it. Loose surfaces also reach their peak at a much larger slip angle and keep almost all of their grip once sliding, which is why gravel and snow slide progressively instead of snapping away.

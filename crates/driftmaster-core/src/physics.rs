@@ -109,7 +109,7 @@ impl SurfaceType {
     pub fn friction_coefficient(&self) -> f32 {
         match self {
             SurfaceType::Asphalt => 1.28,
-            SurfaceType::Gravel => 0.78,
+            SurfaceType::Gravel => 0.84,
             SurfaceType::SnowIce => 0.34,
         }
     }
@@ -121,7 +121,7 @@ impl SurfaceType {
     pub fn friction_lon_lat(&self) -> (f32, f32) {
         match self {
             SurfaceType::Asphalt => (1.30, 1.26),
-            SurfaceType::Gravel => (0.83, 0.78),
+            SurfaceType::Gravel => (0.89, 0.84),
             SurfaceType::SnowIce => (0.38, 0.34),
         }
     }
