@@ -66,7 +66,7 @@ read unchanged.
     - On-road ($d \le W/2$): returns exact road elevation (zero sag/sinking).
     - Transition ($W/2 < d \le W/2 + 8.0$): smooth cosine blend into background rolling terrain.
   - **Unified Closed Ribbon Meshes**: Continuous closed indexed triangle strips for road, outward curbs, and shoulders with upward counter-clockwise winding `[i0, i2, i1, i1, i2, i3]`.
-  - **Surfaces**: Asphalt ($\mu = 1.28$), Gravel ($\mu = 0.78$), Snow/Ice ($\mu = 0.34$). Competition-tyre values. Each surface also carries its own peak slip ratio / slip angle and post-peak sliding plateau — see `SurfaceType` in `physics.rs`. To change how grippy the car feels overall, `friction_coefficient()` is the first lever and the sliding plateau in `tire_curve()` is the second.
+  - **Surfaces**: Asphalt ($\mu = 1.28$), Gravel ($\mu = 0.84$), Snow/Ice ($\mu = 0.34$). Competition-tyre values. Each surface also carries its own peak slip ratio / slip angle and post-peak sliding plateau — see `SurfaceType` in `physics.rs`. To change how grippy the car feels overall, `friction_coefficient()` is the first lever and the sliding plateau in `tire_curve()` is the second.
 - **[crates/driftmaster-core/src/env.rs](file:///c:/git/driftmaster/crates/driftmaster-core/src/env.rs)**:
   - `DriftEnv`: the headless RL environment. `reset(seed)` drops the car at a random point on the lap; `reset_at(...)` is the deterministic version for evaluation. `step(Action)` runs one **50 Hz control tick over 6 solver sub-steps**.
   - Steering goes through `physics::apply_steer_input`, the same rate-limited rack the keyboard drives. Do not let a controller write `steering_angle` directly - it produces dynamics no driver could.
